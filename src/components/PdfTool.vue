@@ -93,6 +93,11 @@ const labels = computed(() =>
           "Leave blank to watermark every page. Example: 1-3, 5.",
         watermarkInvalid:
           "Enter 1–120 characters on one line and check the size, opacity and angle.",
+        watermarkTextInvalid: "Enter 1–120 characters on one line.",
+        watermarkSizeInvalid: "Choose a font size from 12 to 96 points.",
+        watermarkColorInvalid: "Choose a valid text color.",
+        watermarkOpacityInvalid: "Choose opacity from 5% to 100%.",
+        watermarkAngleInvalid: "Choose an angle from −90° to 90°.",
         watermarkRangeInvalid:
           "Choose page numbers within this document, such as 1-3, 5.",
         watermarkNotSelected: "This page is outside your watermark selection.",
@@ -202,6 +207,11 @@ const labels = computed(() =>
         watermarkRangesHint: "留空为所有页面添加水印，例如：1-3, 5。",
         watermarkInvalid:
           "请输入 1–120 字的单行水印，并检查字号、透明度和角度。",
+        watermarkTextInvalid: "请输入 1–120 字的单行水印。",
+        watermarkSizeInvalid: "字号需在 12–96 磅之间。",
+        watermarkColorInvalid: "请选择有效的文字颜色。",
+        watermarkOpacityInvalid: "不透明度需在 5%–100% 之间。",
+        watermarkAngleInvalid: "角度需在 −90° 至 90° 之间。",
         watermarkRangeInvalid: "请填写文档内的页码或范围，例如：1-3, 5。",
         watermarkNotSelected: "当前页不在水印页码范围内。",
         watermarkUpdating: "正在更新水印预览…",
@@ -360,21 +370,54 @@ const isImageMode = computed(() => mode.value === "images-to-pdf");
 const hasPreview = computed(() =>
   ["preview", "watermark"].includes(mode.value),
 );
-const watermarkError = computed(() => {
-  if (mode.value !== "watermark") return "";
-  try {
-    validatePdfWatermarkSettings(watermark.value);
-  } catch {
-    return labels.value.watermarkInvalid;
-  }
+const watermarkFieldErrors = computed(() => {
+  const errors = {
+    text: "",
+    fontSize: "",
+    color: "",
+    opacity: "",
+    angle: "",
+    ranges: "",
+  };
+  if (mode.value !== "watermark") return errors;
+  const settings = watermark.value;
+  if (
+    !settings.text.trim() ||
+    Array.from(settings.text.trim()).length > 120 ||
+    /[\u0000-\u001f\u007f\u2028\u2029]/u.test(settings.text)
+  )
+    errors.text = labels.value.watermarkTextInvalid;
+  if (
+    !Number.isFinite(settings.fontSize) ||
+    settings.fontSize < 12 ||
+    settings.fontSize > 96
+  )
+    errors.fontSize = labels.value.watermarkSizeInvalid;
+  if (!/^#[0-9a-f]{6}$/i.test(settings.color))
+    errors.color = labels.value.watermarkColorInvalid;
+  if (
+    !Number.isFinite(settings.opacity) ||
+    settings.opacity < 0.05 ||
+    settings.opacity > 1
+  )
+    errors.opacity = labels.value.watermarkOpacityInvalid;
+  if (
+    !Number.isFinite(settings.angle) ||
+    settings.angle < -90 ||
+    settings.angle > 90
+  )
+    errors.angle = labels.value.watermarkAngleInvalid;
   if (ranges.value.trim() && pageCount.value) {
     try {
       parsePageGroups(ranges.value, pageCount.value);
     } catch {
-      return labels.value.watermarkRangeInvalid;
+      errors.ranges = labels.value.watermarkRangeInvalid;
     }
   }
-  return "";
+  return errors;
+});
+const watermarkError = computed(() => {
+  return Object.values(watermarkFieldErrors.value).find(Boolean) ?? "";
 });
 const watermarkPageSelected = computed(() => {
   if (!ranges.value.trim() || !pageCount.value) return true;
@@ -951,6 +994,10 @@ function pdfErrorMessage(reason: unknown) {
       return isEnglish.value
         ? "The watermark image could not be validated. Check the text and try again."
         : "无法验证水印图像，请检查水印文字后重试。";
+    if (/10000 placements/i.test(message))
+      return isEnglish.value
+        ? "This document would exceed the 10,000 watermark placement limit. Choose fewer pages or centered placement."
+        : "此文档的水印数量将超过 10,000 个上限，请减少页数或改用居中排列。";
     return isEnglish.value
       ? "The PDF could not be watermarked. Try standardizing the document and try again."
       : "无法为此 PDF 添加水印，请另存为标准 PDF 后重试。";
@@ -1327,12 +1374,27 @@ onBeforeUnmount(() => {
             id="pdf-ranges"
             v-model="ranges"
             :disabled="busy"
+            :aria-invalid="
+              mode === 'watermark' && watermarkFieldErrors.ranges
+                ? 'true'
+                : undefined
+            "
+            :aria-describedby="
+              mode === 'watermark'
+                ? watermarkFieldErrors.ranges
+                  ? 'pdf-ranges-error'
+                  : 'pdf-ranges-hint'
+                : undefined
+            "
             @input="resetResult"
             class="text-input"
             type="text"
             placeholder="1-3, 5"
           />
-          <p class="field-hint">
+          <p
+            class="field-hint"
+            :id="mode === 'watermark' ? 'pdf-ranges-hint' : undefined"
+          >
             {{
               isConversion
                 ? mode === "pdf-to-word" && wordMode === "smart"
@@ -1347,10 +1409,18 @@ onBeforeUnmount(() => {
                     : labels.rangesHint
             }}
           </p>
+          <p
+            v-if="mode === 'watermark' && watermarkFieldErrors.ranges"
+            id="pdf-ranges-error"
+            class="field-hint validation-hint"
+          >
+            {{ watermarkFieldErrors.ranges }}
+          </p>
         </div>
         <PdfWatermarkOptions
           v-if="mode === 'watermark'"
           v-model="watermark"
+          :errors="watermarkFieldErrors"
           :disabled="busy"
           :english="isEnglish"
         />
@@ -1580,7 +1650,7 @@ onBeforeUnmount(() => {
                   @click="pageNumber--"
                 >
                   <ChevronLeft :size="17" /></button
-                ><span
+                ><span role="status" aria-live="polite" aria-atomic="true"
                   >{{ labels.page }} {{ pageNumber }} {{ labels.of }}
                   {{ pageCount || "—" }}</span
                 ><button
@@ -1608,7 +1678,15 @@ onBeforeUnmount(() => {
                 :data-testid="
                   mode === 'watermark' ? 'pdf-watermark-preview' : undefined
                 "
-                :aria-label="labels.previewLabel + ' ' + pageNumber"
+                :aria-label="
+                  (mode === 'watermark'
+                    ? labels.watermarkPreview
+                    : labels.previewLabel) +
+                  ', ' +
+                  labels.page +
+                  ' ' +
+                  pageNumber
+                "
               ></canvas>
             </div>
           </div>

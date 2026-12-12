@@ -4,6 +4,13 @@ import type { PdfWatermarkSettings } from "../lib/pdf-types";
 
 const props = defineProps<{
   modelValue: PdfWatermarkSettings;
+  errors: {
+    text: string;
+    fontSize: string;
+    color: string;
+    opacity: string;
+    angle: string;
+  };
   disabled: boolean;
   english: boolean;
 }>();
@@ -74,8 +81,17 @@ function updateNumber(key: "fontSize" | "angle", event: Event) {
         :placeholder="labels.placeholder"
         maxlength="240"
         autocomplete="off"
+        :aria-invalid="errors.text ? 'true' : undefined"
+        :aria-describedby="errors.text ? 'pdf-watermark-text-error' : undefined"
         @input="update('text', inputValue($event))"
       />
+      <p
+        v-if="errors.text"
+        id="pdf-watermark-text-error"
+        class="watermark-error"
+      >
+        {{ errors.text }}
+      </p>
     </div>
     <div class="watermark-field">
       <label for="pdf-watermark-size">{{ labels.size }}</label>
@@ -86,8 +102,19 @@ function updateNumber(key: "fontSize" | "angle", event: Event) {
         min="12"
         max="96"
         step="1"
+        :aria-invalid="errors.fontSize ? 'true' : undefined"
+        :aria-describedby="
+          errors.fontSize ? 'pdf-watermark-size-error' : undefined
+        "
         @input="updateNumber('fontSize', $event)"
       />
+      <p
+        v-if="errors.fontSize"
+        id="pdf-watermark-size-error"
+        class="watermark-error"
+      >
+        {{ errors.fontSize }}
+      </p>
     </div>
     <div class="watermark-field">
       <label for="pdf-watermark-color">{{ labels.color }}</label>
@@ -95,8 +122,19 @@ function updateNumber(key: "fontSize" | "angle", event: Event) {
         id="pdf-watermark-color"
         type="color"
         :value="modelValue.color"
+        :aria-invalid="errors.color ? 'true' : undefined"
+        :aria-describedby="
+          errors.color ? 'pdf-watermark-color-error' : undefined
+        "
         @input="update('color', inputValue($event))"
       />
+      <p
+        v-if="errors.color"
+        id="pdf-watermark-color-error"
+        class="watermark-error"
+      >
+        {{ errors.color }}
+      </p>
     </div>
     <div class="watermark-field">
       <label for="pdf-watermark-opacity"
@@ -112,8 +150,19 @@ function updateNumber(key: "fontSize" | "angle", event: Event) {
         min="5"
         max="100"
         step="1"
+        :aria-invalid="errors.opacity ? 'true' : undefined"
+        :aria-describedby="
+          errors.opacity ? 'pdf-watermark-opacity-error' : undefined
+        "
         @input="update('opacity', Number(inputValue($event)) / 100)"
       />
+      <p
+        v-if="errors.opacity"
+        id="pdf-watermark-opacity-error"
+        class="watermark-error"
+      >
+        {{ errors.opacity }}
+      </p>
     </div>
     <div class="watermark-field">
       <label for="pdf-watermark-angle">{{ labels.angle }}</label>
@@ -124,8 +173,19 @@ function updateNumber(key: "fontSize" | "angle", event: Event) {
         min="-90"
         max="90"
         step="1"
+        :aria-invalid="errors.angle ? 'true' : undefined"
+        :aria-describedby="
+          errors.angle ? 'pdf-watermark-angle-error' : undefined
+        "
         @input="updateNumber('angle', $event)"
       />
+      <p
+        v-if="errors.angle"
+        id="pdf-watermark-angle-error"
+        class="watermark-error"
+      >
+        {{ errors.angle }}
+      </p>
     </div>
     <div class="watermark-field watermark-text">
       <label for="pdf-watermark-placement">{{ labels.placement }}</label>
@@ -161,6 +221,12 @@ function updateNumber(key: "fontSize" | "angle", event: Event) {
 .watermark-text,
 .watermark-hint {
   grid-column: 1 / -1;
+}
+.watermark-error {
+  margin: 5px 0 0;
+  color: #b43e3e;
+  font-size: 11px;
+  line-height: 1.4;
 }
 .watermark-field label {
   display: flex;

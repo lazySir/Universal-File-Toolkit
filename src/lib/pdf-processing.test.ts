@@ -236,6 +236,19 @@ describe("PDF watermark processing", () => {
     ).toHaveLength(1);
   });
 
+  it("limits total repeated watermark placements across a large document", async () => {
+    const source = await PDFDocument.create();
+    for (let index = 0; index < 60; index++) source.addPage([14_400, 14_400]);
+    await expect(
+      processPdf(
+        "watermark",
+        [pdfFile(await source.save())],
+        { watermark: { ...watermark, placement: "tile" } },
+        () => undefined,
+      ),
+    ).rejects.toThrow(/10000 placements/i);
+  });
+
   it("rejects missing options before reading any file bytes", async () => {
     let read = false;
     const file = {

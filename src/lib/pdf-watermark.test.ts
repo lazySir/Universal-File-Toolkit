@@ -218,44 +218,57 @@ describe("PDF watermark worker validation", () => {
       offset += length + 12;
     }
     const idat = chunks.find((chunk) => chunk.type === "IDAT")!.data;
-    const bad = [
-      chunks[0],
-      { type: "IDAT", data: idat.slice(0, 3) },
-      { type: "tEXt", data: new TextEncoder().encode("k\0v") },
-      { type: "IDAT", data: idat.slice(3) },
-      chunks[chunks.length - 1],
-    ];
-    const output = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])];
-    for (const chunk of bad) {
-      const type = new TextEncoder().encode(chunk.type);
-      const record = new Uint8Array(12 + chunk.data.length);
-      const view = new DataView(record.buffer);
-      view.setUint32(0, chunk.data.length);
-      record.set(type, 4);
-      record.set(chunk.data, 8);
-      const crcBytes = record.subarray(4, 8 + chunk.data.length);
-      let crc = 0xffffffff;
-      for (const byte of crcBytes) {
-        crc ^= byte;
-        for (let bit = 0; bit < 8; bit++)
-          crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    const encodePng = (records: typeof chunks) => {
+      const output = [new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10])];
+      for (const chunk of records) {
+        const type = new TextEncoder().encode(chunk.type);
+        const record = new Uint8Array(12 + chunk.data.length);
+        const view = new DataView(record.buffer);
+        view.setUint32(0, chunk.data.length);
+        record.set(type, 4);
+        record.set(chunk.data, 8);
+        const crcBytes = record.subarray(4, 8 + chunk.data.length);
+        let crc = 0xffffffff;
+        for (const byte of crcBytes) {
+          crc ^= byte;
+          for (let bit = 0; bit < 8; bit++)
+            crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+        }
+        view.setUint32(8 + chunk.data.length, (crc ^ 0xffffffff) >>> 0);
+        output.push(record);
       }
-      view.setUint32(8 + chunk.data.length, (crc ^ 0xffffffff) >>> 0);
-      output.push(record);
-    }
-    const length = output.reduce((sum, part) => sum + part.length, 0);
-    const malformed = new Uint8Array(length);
-    let cursor = 0;
-    for (const part of output) {
-      malformed.set(part, cursor);
-      cursor += part.length;
-    }
-    expect(() =>
-      validatePdfWatermarkOptions({
-        ...options,
-        stamp: { ...options.stamp, bytes: malformed.buffer },
-      }),
-    ).toThrow(/IDAT|contiguous/i);
+      const length = output.reduce((sum, part) => sum + part.length, 0);
+      const encoded = new Uint8Array(length);
+      let cursor = 0;
+      for (const part of output) {
+        encoded.set(part, cursor);
+        cursor += part.length;
+      }
+      return encoded.buffer;
+    };
+    const malformed = [
+      [
+        chunks[0],
+        { type: "IDAT", data: idat.slice(0, 3) },
+        { type: "tEXt", data: new TextEncoder().encode("k\0v") },
+        { type: "IDAT", data: idat.slice(3) },
+        chunks[chunks.length - 1],
+      ],
+      [
+        chunks[0],
+        { type: "IDAT", data: new Uint8Array() },
+        { type: "tEXt", data: new TextEncoder().encode("k\0v") },
+        { type: "IDAT", data: idat },
+        chunks[chunks.length - 1],
+      ],
+    ];
+    for (const records of malformed)
+      expect(() =>
+        validatePdfWatermarkOptions({
+          ...options,
+          stamp: { ...options.stamp, bytes: encodePng(records) },
+        }),
+      ).toThrow(/IDAT|contiguous/i);
   });
 
   it.each([

@@ -281,7 +281,25 @@ test("Chinese watermark respects selected rotated CropBox pages and keeps native
 }) => {
   const source = await sourcePdf(true);
   await openWatermark(page, source);
+  await expect(page.locator(".page-controls [role=status]")).toHaveAttribute(
+    "aria-live",
+    "polite",
+  );
+  await expect(page.getByTestId("pdf-watermark-preview")).toHaveAttribute(
+    "aria-label",
+    /水印预览|Watermark preview/i,
+  );
+  await expect(page.locator(".page-controls [role=status]")).toContainText("4");
   await page.locator("#pdf-watermark-text").fill("内部资料");
+  await page.locator("#pdf-ranges").fill("9");
+  await expect(page.locator("#pdf-ranges")).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
+  await expect(page.locator("#pdf-ranges")).toHaveAttribute(
+    "aria-describedby",
+    "pdf-ranges-error",
+  );
   await page.locator("#pdf-ranges").fill("2-4");
   const output = await downloadPdf(page, "chinese-rotated-watermark.pdf");
   const renders = await comparePdf(page, source, output);
@@ -574,6 +592,15 @@ test("blank watermarks cannot run and changing any setting clears stale download
   await openWatermark(page, await sourcePdf());
   const action = page.locator(".action-row .primary-button");
   await page.locator("#pdf-watermark-text").fill("   ");
+  await expect(page.locator("#pdf-watermark-text")).toHaveAttribute(
+    "aria-invalid",
+    "true",
+  );
+  await expect(page.locator("#pdf-watermark-text")).toHaveAttribute(
+    "aria-describedby",
+    "pdf-watermark-text-error",
+  );
+  await expect(page.locator("#pdf-watermark-text-error")).toContainText(/120/);
   if (await action.isEnabled()) {
     await action.click();
     await expect(page.locator(".error-banner")).toBeVisible();
@@ -602,6 +629,12 @@ test("blank watermarks cannot run and changing any setting clears stale download
     await page.locator(id).fill("");
     await expect(action).toBeDisabled();
     await expect(page.locator(".validation-hint[role=alert]")).toBeVisible();
+    const fieldId = id === "#pdf-watermark-size" ? "size" : "angle";
+    await expect(page.locator(id)).toHaveAttribute("aria-invalid", "true");
+    await expect(page.locator(id)).toHaveAttribute(
+      "aria-describedby",
+      "pdf-watermark-" + fieldId + "-error",
+    );
     await expect(page.locator(".download-button")).toHaveCount(0);
     await page.locator(id).fill(valid);
     await expect(action).toBeEnabled();

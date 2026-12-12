@@ -17,6 +17,7 @@ export interface PdfWatermarkPlacement {
 const MAX_PNG_BYTES = 4 * 1024 * 1024;
 const MAX_PNG_PIXELS = 4_000_000;
 const MAX_PLACEMENTS = 200;
+export const MAX_TOTAL_WATERMARK_PLACEMENTS = 10_000;
 const MIN_VISIBLE_SCALE = 0.25;
 
 function validateStyle(
@@ -109,6 +110,7 @@ export function validatePdfWatermarkOptions(
     chunks = 0,
     hasData = false,
     dataClosed = false,
+    idatStarted = false,
     hasHeader = false,
     hasPalette = false,
     colorType = -1,
@@ -134,7 +136,7 @@ export function validatePdfWatermarkOptions(
       throw new Error(
         "Unsupported critical watermark PNG chunk: " + type + ".",
       );
-    if (hasData && type !== "IDAT") dataClosed = true;
+    if (idatStarted && type !== "IDAT") dataClosed = true;
     if (crc32(bytes, offset + 4, end - 4) !== view.getUint32(end - 4))
       throw new Error("Invalid watermark PNG checksum.");
     if (type === "IHDR") {
@@ -182,6 +184,7 @@ export function validatePdfWatermarkOptions(
         throw new Error("Watermark PNG IDAT chunks must be contiguous.");
       if (colorType === 3 && !hasPalette)
         throw new Error("Indexed watermark PNG requires a palette.");
+      idatStarted = true;
       hasData ||= length > 0;
     }
     if (type === "IEND") {

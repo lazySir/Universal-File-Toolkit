@@ -7,6 +7,7 @@ import type {
 import { PDF_RENDER_LIMITS, validatePdfPageCount } from "./pdf-runtime";
 import {
   getPdfWatermarkPlacements,
+  MAX_TOTAL_WATERMARK_PLACEMENTS,
   validatePdfWatermarkOptions,
 } from "./pdf-watermark";
 
@@ -173,6 +174,7 @@ export async function processPdf(
           ),
         ]
       : document.getPageIndices();
+    let totalPlacements = 0;
     const pages = selected.map((index) => {
       const page = document.getPage(index);
       const userUnitObject = page.node.getInheritableAttribute(
@@ -217,6 +219,11 @@ export async function processPdf(
         watermark.placement,
         watermark.angle,
       );
+      totalPlacements += placements.length;
+      if (totalPlacements > MAX_TOTAL_WATERMARK_PLACEMENTS)
+        throw new Error(
+          "Watermarking is limited to 10000 placements per document. Choose fewer pages or use centered placement.",
+        );
       return {
         page,
         index,
