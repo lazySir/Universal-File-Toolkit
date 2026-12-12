@@ -1,0 +1,1436 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type {
+  TextContent,
+  RenderParameters,
+  PDFOperatorList,
+} from "pdfjs-dist/types/src/display/api";
+import { unzipSync, strFromU8 } from "fflate";
+import { createPdfTaskManager } from "./pdf-runtime";
+import {
+  convertPdf,
+  extractPdfText,
+  positionOcrText,
+  getOcrRenderScale,
+  selectConversionPages,
+} from "./pdf-conversion";
+
+const boundary = vi.hoisted(() => ({
+  getDocument: vi.fn(),
+  createOcrSession: vi.fn(),
+}));
+vi.mock("./ocr", async (original) => ({
+  ...(await original<typeof import("./ocr")>()),
+  createOcrSession: boundary.createOcrSession,
+}));
+const OPS = {
+  save: 10,
+  restore: 11,
+  transform: 12,
+  showText: 44,
+  showSpacedText: 45,
+  nextLineShowText: 46,
+  nextLineSetSpacingShowText: 47,
+  paintImageXObject: 85,
+  setFillRGBColor: 59,
+  setTextRenderingMode: 38,
+  setGState: 9,
+  clip: 29,
+  eoClip: 30,
+  beginMarkedContent: 69,
+  beginMarkedContentProps: 70,
+  endMarkedContent: 71,
+  paintFormXObjectBegin: 74,
+  paintFormXObjectEnd: 75,
+  beginGroup: 76,
+  endGroup: 77,
+  beginAnnotation: 80,
+  constructPath: 91,
+  endPath: 28,
+};
+vi.mock("./pdfjs-loader", () => ({
+  pdfjsApi: async () => ({
+    getDocument: boundary.getDocument,
+    OPS: {
+      save: 10,
+      restore: 11,
+      transform: 12,
+      showText: 44,
+      showSpacedText: 45,
+      nextLineShowText: 46,
+      nextLineSetSpacingShowText: 47,
+      paintImageXObject: 85,
+      setFillRGBColor: 59,
+      setTextRenderingMode: 38,
+      setGState: 9,
+      clip: 29,
+      eoClip: 30,
+      beginMarkedContent: 69,
+      beginMarkedContentProps: 70,
+      endMarkedContent: 71,
+      paintFormXObjectBegin: 74,
+      paintFormXObjectEnd: 75,
+      beginGroup: 76,
+      endGroup: 77,
+      beginAnnotation: 80,
+      constructPath: 91,
+      endPath: 28,
+    },
+  }),
+  pdfDocumentOptions: (data: ArrayBuffer) => ({ data }),
+}));
+
+const managers: ReturnType<typeof createPdfTaskManager>[] = [];
+const start = () => {
+  const manager = createPdfTaskManager();
+  managers.push(manager);
+  return manager;
+};
+afterEach(() => {
+  managers.forEach((manager) => manager.cancel());
+  managers.length = 0;
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  boundary.createOcrSession.mockReset();
+});
+
+function content(
+  text: string,
+  transform = [12, 0, 0, 12, 40, 700],
+): TextContent {
+  return {
+    items: [
+      {
+        str: text,
+        dir: "ltr",
+        transform,
+        width: 72,
+        height: 12,
+        fontName: "body",
+        hasEOL: true,
+      },
+    ],
+    styles: {
+      body: {
+        fontFamily: "Noto Sans Bold Italic",
+        ascent: 0.8,
+        descent: -0.2,
+        vertical: false,
+      },
+    },
+    lang: "zh-CN",
+  };
+}
+function fixture(texts: string[]) {
+  const cleanups = texts.map(() => vi.fn());
+  const pages = texts.map((text, index) => ({
+    getViewport: ({ scale }: { scale: number }) => ({
+      width: 600 * scale,
+      height: 800 * scale,
+      scale,
+      transform: [scale, 0, 0, -scale, 0, 800 * scale],
+    }),
+    getTextContent: async () => content(text),
+    getOperatorList: async (): Promise<PDFOperatorList> => ({
+      fnArray: [OPS.setFillRGBColor, OPS.showText],
+      argsArray: [["#123abc"], [[{ unicode: text }]]],
+    }),
+    commonObjs: {
+      has: (_name: string) => true,
+      get: (_name: string) => ({ name: "ABCDEF+SourceHanSerif-Bold" }),
+    },
+    render: vi.fn((_parameters: RenderParameters) => ({
+      promise: Promise.resolve(),
+      cancel: vi.fn(),
+    })),
+    cleanup: cleanups[index],
+  }));
+  const destroy = vi.fn(async () => undefined);
+  const getPage = vi.fn(async (number: number) => pages[number - 1]);
+  boundary.getDocument.mockReturnValue({
+    promise: Promise.resolve({ numPages: pages.length, getPage }),
+    destroy,
+  });
+  return { pages, getPage, destroy, cleanups };
+}
+const file = () =>
+  new File(["%PDF-1.7"], "报告.pdf", { type: "application/pdf" });
+function browserCanvas() {
+  const canvases: { width: number; height: number }[] = [];
+  const jpeg = new Uint8Array([255, 216, 255, 224, 0, 0, 255, 217]);
+  vi.stubGlobal("document", {
+    createElement: () => {
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({}),
+        toBlob: (callback: (blob: Blob) => void, type: string) =>
+          callback(new Blob([jpeg], { type })),
+      };
+      canvases.push(canvas);
+      return canvas;
+    },
+  });
+  return canvases;
+}
+
+function ocrFixture() {
+  const page = {
+    text: "Recognized 中文\n",
+    confidence: 92,
+    lines: [
+      {
+        text: "Recognized 中文",
+        confidence: 92,
+        bbox: { x0: 120, y0: 240, x1: 900, y1: 300 },
+      },
+    ],
+  };
+  const session = {
+    recognize: vi.fn(async () => structuredClone(page)),
+    dispose: vi.fn(async () => undefined),
+  };
+  boundary.createOcrSession.mockReturnValue(session);
+  return { page, session };
+}
+
+function scanLayoutFixture(complex = false, holdBackgroundEncoding = false) {
+  const width = 100;
+  const height = 70;
+  const original = new Uint8ClampedArray(width * height * 4).fill(255);
+  const paint = (
+    left: number,
+    top: number,
+    w: number,
+    h: number,
+    color: number[],
+  ) => {
+    for (let y = top; y < top + h; y++)
+      for (let x = left; x < left + w; x++)
+        original.set(color, (y * width + x) * 4);
+  };
+  for (const left of [20, 34]) {
+    paint(left, 18, 2, 18, [20, 80, 160, 255]);
+    paint(left + 8, 18, 2, 18, [20, 80, 160, 255]);
+    paint(left, 18, 10, 2, [20, 80, 160, 255]);
+    paint(left, 26, 10, 2, [20, 80, 160, 255]);
+  }
+  paint(70, 50, 10, 10, [180, 20, 30, 255]);
+  if (complex) paint(10, 26, 60, 1, [20, 80, 160, 255]);
+  const canvases: { width: number; height: number }[] = [];
+  let finishEncoding: (() => void) | undefined;
+  vi.stubGlobal("document", {
+    createElement: () => {
+      let pixels = new Uint8ClampedArray(original);
+      const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+          getImageData: () => ({
+            data: new Uint8ClampedArray(original),
+            width,
+            height,
+          }),
+          putImageData: (image: ImageData) => {
+            pixels = new Uint8ClampedArray(image.data);
+          },
+        }),
+        toBlob: (callback: (blob: Blob) => void, type: string) => {
+          const finish = () =>
+            callback(new Blob([new Uint8Array(pixels)], { type }));
+          if (holdBackgroundEncoding && canvases.length === 2)
+            finishEncoding = finish;
+          else finish();
+        },
+      };
+      canvases.push(canvas);
+      return canvas;
+    },
+  });
+  const source = fixture([""]);
+  source.pages[0].getViewport = ({ scale }) => ({
+    width: width * scale,
+    height: height * scale,
+    scale,
+    transform: [scale, 0, 0, -scale, 0, height * scale],
+  });
+  source.pages[0].getOperatorList = async () => ({
+    fnArray: [OPS.save, OPS.transform, OPS.paintImageXObject, OPS.restore],
+    argsArray: [[], [width, 0, 0, height, 0, 0], ["scan", width, height], []],
+  });
+  const { session } = ocrFixture();
+  session.recognize.mockResolvedValue({
+    text: "中文",
+    confidence: 95,
+    lines: [
+      {
+        text: "中文",
+        confidence: 95,
+        bbox: { x0: 20, y0: 18, x1: 44, y1: 36 },
+      },
+    ],
+  });
+  return {
+    source,
+    session,
+    original,
+    canvases,
+    width,
+    height,
+    pendingEncoding: () => finishEncoding,
+  };
+}
+
+describe("PDF OCR with retained graphics", () => {
+  it("replaces safe scan letters with editable text of the original color and retains graphics", async () => {
+    const { original, width, height, canvases, source, session } =
+      scanLayoutFixture();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "ocr-layout",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const xml = strFromU8(archive["word/document.xml"]);
+    expect(xml).toContain("中文");
+    expect(xml).toContain('w:color w:val="1450A0"');
+    const media = Object.keys(archive).filter((name) =>
+      name.startsWith("word/media/"),
+    );
+    expect(media).toHaveLength(1);
+    const expected = new Uint8Array(original);
+    for (let y = 17; y < 37; y++)
+      for (let x = 19; x < 45; x++)
+        expected.fill(255, (y * width + x) * 4, (y * width + x) * 4 + 4);
+    expect(archive[media[0]]).toEqual(expected);
+    expect(archive[media[0]].length).toBe(width * height * 4);
+    expect(result.warnings).toEqual([{ code: "ocr-layout", pages: [1] }]);
+    expect(
+      canvases.every((canvas) => canvas.width === 0 && canvas.height === 0),
+    ).toBe(true);
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps unsafe scan text as an image without an editable duplicate", async () => {
+    const { original } = scanLayoutFixture(true);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "ocr-layout",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    expect(strFromU8(archive["word/document.xml"])).not.toContain("中文");
+    const media = Object.keys(archive).find((name) =>
+      name.startsWith("word/media/"),
+    )!;
+    expect(archive[media]).toEqual(new Uint8Array(original));
+    expect(result.warnings).toEqual([
+      { code: "ocr-layout", pages: [1] },
+      { code: "ocr-preserved-text", pages: [1] },
+    ]);
+  });
+
+  it("retains a page image and an empty recognition warning when no text is detected", async () => {
+    const { session, original } = scanLayoutFixture();
+    session.recognize.mockResolvedValue({ text: "", confidence: 0, lines: [] });
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "ocr-layout",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const media = Object.keys(archive).find((name) =>
+      name.startsWith("word/media/"),
+    )!;
+    expect(archive[media]).toEqual(new Uint8Array(original));
+    expect(result.warnings).toEqual([
+      { code: "ocr-layout", pages: [1] },
+      { code: "ocr-empty", pages: [1] },
+    ]);
+  });
+
+  it("applies the ten-page OCR limit to retained-graphics Word mode", async () => {
+    const source = fixture(Array.from({ length: 11 }, () => ""));
+    await expect(
+      convertPdf(file(), {
+        kind: "word",
+        wordMode: "ocr-layout",
+        task: start().start(),
+      }),
+    ).rejects.toMatchObject({ code: "ocr-page-limit" });
+    expect(source.getPage).not.toHaveBeenCalled();
+    expect(boundary.createOcrSession).not.toHaveBeenCalled();
+  });
+
+  it("cancels a pending background encoding and ignores its late completion", async () => {
+    const { source, session, canvases, pendingEncoding } = scanLayoutFixture(
+      false,
+      true,
+    );
+    const manager = start();
+    const publish = vi.fn();
+    const result = convertPdf(file(), {
+      kind: "word",
+      wordMode: "ocr-layout",
+      task: manager.start(),
+    });
+    void result.then(publish, () => undefined);
+    const rejection = expect(result).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await vi.waitFor(() => expect(pendingEncoding()).toBeTypeOf("function"));
+    manager.cancel();
+    await rejection;
+    pendingEncoding()!();
+    await Promise.resolve();
+    expect(publish).not.toHaveBeenCalled();
+    expect(canvases).toHaveLength(2);
+    expect(
+      canvases.every((canvas) => canvas.width === 0 && canvas.height === 0),
+    ).toBe(true);
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+    expect(source.cleanups[0]).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("PDF OCR integration", () => {
+  it("exports positioned editable scan text with confidence and without a duplicate image layer", async () => {
+    browserCanvas();
+    const source = fixture(["ignored native text"]);
+    const { session } = ocrFixture();
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "ocr",
+      ocr: { language: "chi_sim+eng" },
+      task: manager.start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const xml = strFromU8(archive["word/document.xml"]);
+    expect(xml).toContain("Recognized 中文");
+    expect(xml).not.toContain("ignored native text");
+    expect(xml).toContain("margin-left:40pt;margin-top:80pt;width:260pt");
+    expect(
+      Object.keys(archive).some((name) => name.startsWith("word/media/")),
+    ).toBe(false);
+    expect(result.ocrPages).toEqual([{ number: 1, confidence: 92 }]);
+    expect(result.warnings).toEqual([{ code: "ocr-text-only", pages: [1] }]);
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("reuses one engine for missing-text pages while keeping the original TXT text layer", async () => {
+    browserCanvas();
+    fixture(["native exact", "", ""]);
+    const { session } = ocrFixture();
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "text",
+      ocr: { language: "eng" },
+      task: manager.start(),
+    });
+    const text = await result.outputs[0].blob.text();
+    expect(text).toContain("native exact");
+    expect(text.match(/Recognized 中文/g)).toHaveLength(2);
+    expect(boundary.createOcrSession).toHaveBeenCalledTimes(1);
+    expect(session.recognize).toHaveBeenCalledTimes(2);
+    expect(result.ocrPages?.map((page) => page.number)).toEqual([2, 3]);
+  });
+
+  it("avoids loading OCR resources if all selected TXT pages already have text", async () => {
+    fixture(["native text"]);
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "text",
+      ocr: { language: "eng" },
+      task: manager.start(),
+    });
+    expect(boundary.createOcrSession).not.toHaveBeenCalled();
+    expect(result.ocrPages).toBeUndefined();
+  });
+
+  it("reports uncertain recognition and empty pages while preserving page separation", async () => {
+    browserCanvas();
+    fixture(["", ""]);
+    const { session, page } = ocrFixture();
+    session.recognize
+      .mockResolvedValueOnce({ ...page, confidence: 65 })
+      .mockResolvedValueOnce({ text: "", confidence: 0, lines: [] });
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "text",
+      ocr: { language: "eng" },
+      task: manager.start(),
+    });
+    expect(result.warnings).toEqual([
+      { code: "ocr-low-confidence", pages: [1] },
+      { code: "ocr-empty", pages: [2] },
+    ]);
+    expect(await result.outputs[0].blob.text()).toContain("\f");
+  });
+
+  it("does not offer an empty result when OCR finds no readable text", async () => {
+    browserCanvas();
+    fixture([""]);
+    const { session } = ocrFixture();
+    session.recognize.mockResolvedValue({ text: "", confidence: 0, lines: [] });
+    const manager = start();
+    await expect(
+      convertPdf(file(), {
+        kind: "word",
+        wordMode: "ocr",
+        task: manager.start(),
+      }),
+    ).rejects.toMatchObject({ code: "no-text" });
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies the OCR page cap before starting rendering or an engine", async () => {
+    const canvases = browserCanvas();
+    const source = fixture(Array.from({ length: 11 }, () => ""));
+    const manager = start();
+    await expect(
+      convertPdf(file(), {
+        kind: "text",
+        ocr: { language: "eng" },
+        task: manager.start(),
+      }),
+    ).rejects.toMatchObject({ code: "ocr-page-limit" });
+    expect(source.getPage).not.toHaveBeenCalled();
+    expect(canvases).toHaveLength(0);
+    expect(boundary.createOcrSession).not.toHaveBeenCalled();
+  });
+
+  it("releases the session and PDF when recognition is cancelled", async () => {
+    browserCanvas();
+    const source = fixture([""]);
+    const { session } = ocrFixture();
+    session.recognize.mockImplementation(() => new Promise(() => undefined));
+    const manager = start();
+    const result = convertPdf(file(), {
+      kind: "text",
+      ocr: { language: "eng" },
+      task: manager.start(),
+    });
+    const assertion = expect(result).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await vi.waitFor(() => expect(session.recognize).toHaveBeenCalled());
+    manager.cancel();
+    await assertion;
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+  });
+
+  it("uses actual independently rounded raster dimensions and rejects out-of-page boxes", () => {
+    const { page } = ocrFixture();
+    const [item] = positionOcrText(
+      page,
+      { width: 1801, height: 2401 },
+      { width: 600, height: 800 },
+    );
+    expect(item.x).toBeCloseTo((120 * 600) / 1801);
+    expect(item.y).toBeCloseTo((240 * 800) / 2401);
+    expect(() =>
+      positionOcrText(
+        page,
+        { width: 100, height: 100 },
+        { width: 600, height: 800 },
+      ),
+    ).toThrow(/outside/);
+  });
+});
+
+describe("PDF scan raster resolution", () => {
+  const viewport = {
+    width: 600,
+    height: 450,
+    transform: [1, 0, 0, -1, 0, 450],
+  };
+  function scan(
+    width: number,
+    height: number,
+    matrix = [600, 0, 0, 450, 0, 0],
+  ): PDFOperatorList {
+    return {
+      fnArray: [OPS.save, OPS.transform, OPS.paintImageXObject, OPS.restore],
+      argsArray: [[], matrix, ["scan", width, height], []],
+    };
+  }
+  it("keeps a full-page scan at native resolution and caps high-resolution scans", () => {
+    expect(getOcrRenderScale(scan(1200, 900), viewport, OPS)).toBe(2);
+    expect(getOcrRenderScale(scan(3600, 2700), viewport, OPS)).toBe(3);
+  });
+  it("resolves rotated pages and nested transform stacks without interpolating scans", () => {
+    expect(
+      getOcrRenderScale(
+        scan(1200, 900),
+        { width: 450, height: 600, transform: [0, 1, 1, 0, 0, 0] },
+        OPS,
+      ),
+    ).toBe(2);
+    const operators = scan(1200, 900, [1, 0, 0, 1, 0, 0]);
+    operators.fnArray.splice(2, 0, OPS.save, OPS.transform);
+    operators.argsArray.splice(2, 0, [], [600, 0, 0, 450, 0, 0]);
+    expect(getOcrRenderScale(operators, viewport, OPS)).toBe(2);
+  });
+  it("keeps the default for partial, skewed, multiple-image and text pages", () => {
+    expect(
+      getOcrRenderScale(scan(1200, 900, [300, 0, 0, 225, 0, 0]), viewport, OPS),
+    ).toBe(3);
+    expect(
+      getOcrRenderScale(
+        scan(1200, 900, [600, 0, 10, 450, 0, 0]),
+        viewport,
+        OPS,
+      ),
+    ).toBe(3);
+    const multiple = scan(1200, 900);
+    multiple.fnArray.push(OPS.paintImageXObject);
+    multiple.argsArray.push(["second", 100, 100]);
+    expect(getOcrRenderScale(multiple, viewport, OPS)).toBe(3);
+    const text = scan(1200, 900);
+    text.fnArray.push(OPS.showText);
+    text.argsArray.push([]);
+    expect(getOcrRenderScale(text, viewport, OPS)).toBe(3);
+  });
+});
+
+describe("PDF OCR progress", () => {
+  it("keeps total progress monotonic across engine stages and multiple pages", async () => {
+    browserCanvas();
+    fixture(["", ""]);
+    const { session, page } = ocrFixture();
+    session.recognize.mockImplementation(async () => {
+      const report = boundary.createOcrSession.mock.calls[0][2];
+      report(1, "loading tesseract core");
+      report(0.2, "loading language traineddata");
+      report(0, "recognizing text");
+      report(0.8, "recognizing text");
+      return structuredClone(page);
+    });
+    const totals: number[] = [];
+    const pageProgress: number[] = [];
+    const manager = start();
+    await convertPdf(file(), {
+      kind: "text",
+      ocr: { language: "eng" },
+      task: manager.start(),
+      onProgress: (percent) => totals.push(percent),
+      onOcrProgress: (percent, _page, _total, overall) => {
+        pageProgress.push(percent);
+        totals.push(overall);
+      },
+    });
+    expect(
+      totals.every((value, index) => index === 0 || value >= totals[index - 1]),
+    ).toBe(true);
+    expect(totals.at(-1)).toBe(100);
+    expect(pageProgress.filter((value) => value === 0)).toHaveLength(2);
+    expect(pageProgress.filter((value) => value === 100)).toHaveLength(2);
+  });
+});
+
+describe("PDF conversion page selection", () => {
+  it("deduplicates page ranges while preserving the requested page order", () => {
+    expect(selectConversionPages("3, 1-2, 3", 4, 100)).toEqual([3, 1, 2]);
+    expect(selectConversionPages("", 3, 100)).toEqual([1, 2, 3]);
+    expect(() => selectConversionPages("2-8", 8, 5)).toThrow(/5/);
+    expect(() => selectConversionPages("0, 2", 4, 100)).toThrow();
+  });
+});
+
+describe("PDF text positioning", () => {
+  it("retains the displayed baseline for horizontal fragments with mixed font sizes", () => {
+    const small = extractPdfText(
+      content("small", [12, 0, 0, 12, 40, 700]),
+      [1, 0, 0, -1, 0, 800],
+    );
+    const large = extractPdfText(
+      content("large", [24, 0, 0, 24, 90, 700]),
+      [1, 0, 0, -1, 0, 800],
+    );
+    expect(small[0]).toMatchObject({ baseline: 100 });
+    expect(large[0]).toMatchObject({ baseline: 100 });
+    expect(small[0].y).toBeCloseTo(90.4);
+    expect(large[0].y).toBeCloseTo(80.8);
+    const turned = extractPdfText(
+      content("turned", [0, 12, -12, 0, 40, 700]),
+      [1, 0, 0, -1, 0, 800],
+    );
+    expect(turned[0]).not.toHaveProperty("baseline");
+  });
+
+  it("maps bottom-origin PDF text into displayed top-origin coordinates and keeps Chinese styling", () => {
+    const items = extractPdfText(content("中文测试"), [1, 0, 0, -1, 0, 800]);
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({
+      text: "中文测试",
+      x: 40,
+      width: 72,
+      fontSize: 12,
+      bold: true,
+      italic: true,
+      direction: "ltr",
+    });
+    expect(items[0].y).toBeCloseTo(90.4);
+    expect(items[0].height).toBeCloseTo(12);
+  });
+  it("uses the rotated viewport when locating page text and ignores invalid coordinates", () => {
+    const rotated = extractPdfText(content("turned"), [0, 1, 1, 0, 0, 0]);
+    expect(rotated[0].x).toBeCloseTo(697.6);
+    expect(rotated[0].y).toBeCloseTo(40);
+    expect(rotated[0].width).toBeCloseTo(12);
+    expect(rotated[0].height).toBeCloseTo(72);
+    expect(
+      extractPdfText(
+        content("bad", [12, 0, 0, 12, NaN, 700]),
+        [1, 0, 0, -1, 0, 800],
+      ),
+    ).toEqual([]);
+  });
+  it("preserves font height when horizontal text scaling compresses the glyphs", () => {
+    const items = extractPdfText(
+      content("compressed", [8, 0, 0, 12, 40, 700]),
+      [1, 0, 0, -1, 0, 800],
+    );
+    expect(items[0]).toMatchObject({ fontSize: 12, width: 72, height: 12 });
+  });
+});
+
+describe("PDF to flowing Word", () => {
+  it("keeps a wholly scanned document as image pages instead of producing an empty result", async () => {
+    browserCanvas();
+    fixture([""]);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "reflow",
+      task: start().start(),
+    });
+    const document = strFromU8(
+      unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+        "word/document.xml"
+      ],
+    );
+    expect(document).toContain('r:embed="image1"');
+    expect(document).not.toContain("<w:txbxContent>");
+    expect(result.warnings).toEqual([{ code: "partial-text", pages: [1] }]);
+  });
+
+  it("exports normal text as paragraphs without rasterizing or retaining a page background", async () => {
+    const source = fixture(["editable body"]);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "reflow",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const document = strFromU8(archive["word/document.xml"]);
+    expect(document).toContain("editable body");
+    expect(document).not.toContain("<w:txbxContent>");
+    expect(
+      Object.keys(archive).some((name) => name.startsWith("word/media/")),
+    ).toBe(false);
+    expect(source.pages[0].render).not.toHaveBeenCalled();
+    expect(result.warnings).toEqual([{ code: "reflow-layout", pages: [1] }]);
+    expect(source.destroy).toHaveBeenCalledOnce();
+  });
+
+  it("retains scans as images among flowing pages and reports their page numbers", async () => {
+    browserCanvas();
+    const source = fixture(["flowing body", ""]);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "reflow",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const document = strFromU8(archive["word/document.xml"]);
+    expect(document).toContain("flowing body");
+    expect(document).toContain('r:embed="image2"');
+    expect(document).not.toContain("<w:txbxContent>");
+    expect(source.pages[0].render).not.toHaveBeenCalled();
+    expect(source.pages[1].render).toHaveBeenCalledOnce();
+    expect(result.warnings).toEqual([
+      { code: "partial-text", pages: [2] },
+      { code: "reflow-layout", pages: [1] },
+    ]);
+  });
+});
+
+describe.each(["editable", "reflow"] as const)(
+  "PDF text visibility in %s Word",
+  (wordMode) => {
+    const cases = [
+      { name: "path clipping", before: [OPS.clip], args: [[]] },
+      { name: "even-odd clipping", before: [OPS.eoClip], args: [[]] },
+      {
+        name: "outer clip after an inner graphics restore",
+        before: [OPS.clip, OPS.constructPath, OPS.save, OPS.restore],
+        args: [[], [OPS.endPath, []], [], []],
+      },
+      {
+        name: "Form bounding box clipping",
+        before: [OPS.paintFormXObjectBegin],
+        args: [[null, new Float32Array([0, 0, 10, 10])]],
+      },
+      {
+        name: "transparency group clipping",
+        before: [OPS.beginGroup],
+        args: [[{ bbox: [0, 0, 10, 10] }]],
+      },
+      {
+        name: "optional content nested in a tagged span",
+        before: [OPS.beginMarkedContentProps, OPS.beginMarkedContent],
+        args: [["OC", { type: "OCG", id: "hidden" }], ["Span"]],
+      },
+      {
+        name: "optional content after graphics restore",
+        before: [OPS.beginMarkedContentProps, OPS.save, OPS.restore],
+        args: [["OC", { type: "OCG", id: "hidden" }], [], []],
+      },
+      {
+        name: "optional content after an inner tag closes",
+        before: [
+          OPS.beginMarkedContentProps,
+          OPS.beginMarkedContent,
+          OPS.endMarkedContent,
+        ],
+        args: [["OC", { type: "OCG", id: "hidden" }], ["Span"], []],
+      },
+      {
+        name: "outer group after a nested unbounded Form ends",
+        before: [
+          OPS.beginGroup,
+          OPS.paintFormXObjectBegin,
+          OPS.paintFormXObjectEnd,
+        ],
+        args: [[{ bbox: [0, 0, 10, 10] }], [null, null], []],
+      },
+      {
+        name: "annotation appearance drawn after text",
+        before: [],
+        args: [],
+        after: [OPS.beginAnnotation],
+        afterArgs: [["id", [25, 90, 265, 130]]],
+      },
+    ];
+    it.each(cases)(
+      "preserves $name as an image without republishing the text",
+      async ({ before, args, after = [], afterArgs = [] }) => {
+        browserCanvas();
+        const source = fixture(["VISIBILITY-SECRET"]);
+        source.pages[0].getOperatorList = async () => ({
+          fnArray: [...before, OPS.showText, ...after],
+          argsArray: [
+            ...args,
+            [[{ unicode: "VISIBILITY-SECRET" }]],
+            ...afterArgs,
+          ],
+        });
+        const result = await convertPdf(file(), {
+          kind: "word",
+          wordMode,
+          task: start().start(),
+        });
+        const archive = unzipSync(
+          new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+        );
+        const document = strFromU8(archive["word/document.xml"]);
+        expect(document).not.toContain("VISIBILITY-SECRET");
+        expect(archive["word/media/page-1.png"]).toBeDefined();
+        expect(result.warnings).toEqual([
+          { code: "layout-fallback", pages: [1] },
+        ]);
+        expect(
+          source.pages[0].render.mock.calls[0][0].operationsFilter,
+        ).toBeUndefined();
+      },
+    );
+
+    it.each([
+      { before: [OPS.save, OPS.clip, OPS.restore], args: [[], [], []] },
+      { before: [OPS.save, OPS.eoClip, OPS.restore], args: [[], [], []] },
+      {
+        before: [OPS.paintFormXObjectBegin, OPS.paintFormXObjectEnd],
+        args: [[null, new Float32Array([0, 0, 10, 10])], []],
+      },
+      {
+        before: [OPS.beginGroup, OPS.endGroup],
+        args: [[{ bbox: [0, 0, 10, 10] }], []],
+      },
+      {
+        before: [OPS.beginMarkedContentProps, OPS.endMarkedContent],
+        args: [["OC", { type: "OCG", id: "hidden" }], []],
+      },
+      {
+        before: [
+          OPS.save,
+          OPS.beginMarkedContentProps,
+          OPS.endMarkedContent,
+          OPS.restore,
+        ],
+        args: [[], ["OC", { type: "OCG", id: "hidden" }], [], []],
+      },
+      { before: [OPS.beginMarkedContentProps], args: [["Span", { MCID: 1 }]] },
+    ])(
+      "keeps ordinary tagged text and text after restored graphics editable (%#)",
+      async ({ before, args }) => {
+        browserCanvas();
+        const source = fixture(["Visible body"]);
+        source.pages[0].getOperatorList = async () => ({
+          fnArray: [...before, OPS.showText],
+          argsArray: [...args, [[{ unicode: "Visible body" }]]],
+        });
+        const result = await convertPdf(file(), {
+          kind: "word",
+          wordMode,
+          task: start().start(),
+        });
+        const archive = unzipSync(
+          new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+        );
+        expect(strFromU8(archive["word/document.xml"])).toContain(
+          "Visible body",
+        );
+        expect(result.warnings).not.toContainEqual({
+          code: "layout-fallback",
+          pages: [1],
+        });
+      },
+    );
+
+    it.each([OPS.clip, OPS.eoClip])(
+      "keeps a transformed full-page rectangular clip editable (%s)",
+      async (clip) => {
+        browserCanvas();
+        const source = fixture(["Visible Chinese 中文"]);
+        source.pages[0].getOperatorList = async () => ({
+          fnArray: [OPS.transform, clip, OPS.constructPath, OPS.showText],
+          argsArray: [
+            [2, 0, 0, 2, 0, 0],
+            [],
+            [
+              OPS.endPath,
+              [
+                new Float32Array([
+                  0, 0, 0, 1, 300, 0, 1, 300, 400, 1, 0, 400, 4,
+                ]),
+              ],
+              new Float32Array([0, 0, 300, 400]),
+            ],
+            [[{ unicode: "Visible Chinese 中文" }]],
+          ],
+        });
+        const result = await convertPdf(file(), {
+          kind: "word",
+          wordMode,
+          task: start().start(),
+        });
+        const archive = unzipSync(
+          new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+        );
+        expect(strFromU8(archive["word/document.xml"])).toContain(
+          "Visible Chinese 中文",
+        );
+        expect(result.warnings).not.toContainEqual({
+          code: "layout-fallback",
+          pages: [1],
+        });
+      },
+    );
+  },
+);
+
+describe("PDF conversion output and resource lifetime", () => {
+  it("exports only selected pages as a UTF-8 text file and reports partial scan pages", async () => {
+    const source = fixture(["第一页", "", "第三页"]);
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "text",
+      ranges: "3,2",
+      task: manager.start(),
+    });
+    expect(result.outputs[0].name).toBe("报告.txt");
+    expect(result.outputs[0].blob.type).toBe("text/plain;charset=utf-8");
+    expect(await result.outputs[0].blob.text()).toContain("第三页");
+    expect(await result.outputs[0].blob.text()).not.toContain("第一页");
+    expect(result.warnings).toEqual([{ code: "partial-text", pages: [2] }]);
+    expect(source.getPage.mock.calls.map(([number]) => number)).toEqual([3, 2]);
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+    expect(source.cleanups[1]).toHaveBeenCalledTimes(1);
+    expect(source.cleanups[2]).toHaveBeenCalledTimes(1);
+  });
+  it("creates a real editable DOCX and releases the PDF after packaging", async () => {
+    browserCanvas();
+    const source = fixture(["Editable & 中文"]);
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "editable",
+      task: manager.start(),
+    });
+    expect(result.outputs[0].name).toBe("报告.docx");
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    expect(strFromU8(archive["word/document.xml"])).toContain(
+      "Editable &amp; 中文",
+    );
+    expect(strFromU8(archive["word/document.xml"])).toContain("123ABC");
+    expect(strFromU8(archive["word/document.xml"])).toContain("SourceHanSerif");
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+  });
+  it("rejects scans with a typed error instead of offering an empty editable document", async () => {
+    browserCanvas();
+    const source = fixture(["", "   "]);
+    const manager = start();
+    await expect(
+      convertPdf(file(), { kind: "word", task: manager.start() }),
+    ).rejects.toMatchObject({ code: "no-text" });
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+  });
+  it("keeps graphics behind editable text and retains entire scanned pages in mixed documents", async () => {
+    const canvases = browserCanvas();
+    const source = fixture(["editable", ""]);
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: manager.start(),
+    });
+    const filter = source.pages[0].render.mock.calls[0][0].operationsFilter;
+    expect(filter).toBeTypeOf("function");
+    const operatorList = {
+      fnArray: [
+        OPS.showText,
+        OPS.showSpacedText,
+        OPS.nextLineShowText,
+        OPS.nextLineSetSpacingShowText,
+        OPS.paintImageXObject,
+      ],
+      argsArray: [],
+      lastChunk: true,
+      separateAnnots: null,
+    };
+    expect(
+      operatorList.fnArray.map((_, index) => filter!(index, operatorList)),
+    ).toEqual([false, false, false, false, true]);
+    expect(
+      source.pages[1].render.mock.calls[0][0].operationsFilter,
+    ).toBeUndefined();
+    expect(result.warnings).toEqual([{ code: "partial-text", pages: [2] }]);
+    expect(
+      canvases.every((canvas) => canvas.width === 0 && canvas.height === 0),
+    ).toBe(true);
+  });
+  it("cancels a pending text extraction without publishing results and destroys its document", async () => {
+    const source = fixture(["never"]);
+    let started!: () => void;
+    const extracting = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    source.pages[0].getTextContent = () => {
+      started();
+      return new Promise<TextContent>(() => undefined);
+    };
+    const manager = start();
+    const result = convertPdf(file(), { kind: "text", task: manager.start() });
+    const assertion = expect(result).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await extracting;
+    manager.cancel();
+    await assertion;
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+    expect(source.cleanups[0]).toHaveBeenCalledTimes(1);
+  });
+  it("exports JPEG pages with matching names and media types while releasing every canvas", async () => {
+    const canvases = browserCanvas();
+    const source = fixture(["one", "two", "three"]);
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "images",
+      imageType: "jpeg",
+      ranges: "3,1",
+      scale: 2,
+      task: manager.start(),
+    });
+    expect(
+      result.outputs.map((output) => [output.name, output.blob.type]),
+    ).toEqual([
+      ["报告-page-003.jpg", "image/jpeg"],
+      ["报告-page-001.jpg", "image/jpeg"],
+    ]);
+    expect(result.warnings).toEqual([]);
+    expect(canvases).toHaveLength(2);
+    expect(
+      canvases.every((canvas) => canvas.width === 0 && canvas.height === 0),
+    ).toBe(true);
+    expect(source.pages[2].render.mock.calls[0][0].viewport).toMatchObject({
+      width: 1200,
+      height: 1600,
+    });
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+  });
+  it("packages entirely scanned PDFs as page images in appearance mode", async () => {
+    browserCanvas();
+    const source = fixture(["", ""]);
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      wordMode: "appearance",
+      task: manager.start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const media = Object.keys(archive).filter((name) =>
+      name.startsWith("word/media/"),
+    );
+    expect(media).toHaveLength(2);
+    expect(media.every((name) => name.endsWith(".png"))).toBe(true);
+    expect(result.warnings).toEqual([]);
+    expect(
+      source.pages[0].render.mock.calls[0][0].operationsFilter,
+    ).toBeUndefined();
+  });
+  it("rejects an oversized selected set before allocating any page canvases", async () => {
+    const canvases = browserCanvas();
+    const source = fixture(Array.from({ length: 51 }, () => "text"));
+    const manager = start();
+    await expect(
+      convertPdf(file(), { kind: "word", task: manager.start() }),
+    ).rejects.toMatchObject({ code: "page-limit" });
+    expect(canvases).toHaveLength(0);
+    expect(source.getPage).not.toHaveBeenCalled();
+    expect(source.destroy).toHaveBeenCalledTimes(1);
+  });
+  it("does not return a stale result when a completion callback cancels its task", async () => {
+    fixture(["text"]);
+    const manager = start();
+    const result = convertPdf(file(), {
+      kind: "text",
+      task: manager.start(),
+      onProgress: (percent) => {
+        if (percent === 100) manager.cancel();
+      },
+    });
+    await expect(result).rejects.toMatchObject({ name: "AbortError" });
+  });
+  it.each([1, 2, 3, 4, 5, 6, 7])(
+    "preserves text rendering mode %s as a full-page image without exposing hidden or clipped text",
+    async (renderMode) => {
+      browserCanvas();
+      const source = fixture(["hidden OCR layer"]);
+      source.pages[0].getOperatorList = async () => ({
+        fnArray: [OPS.setTextRenderingMode, OPS.showText],
+        argsArray: [[renderMode], [[{ unicode: "hidden OCR layer" }]]],
+        lastChunk: true,
+        separateAnnots: null,
+      });
+      const manager = start();
+      const result = await convertPdf(file(), {
+        kind: "word",
+        wordMode: "editable",
+        task: manager.start(),
+      });
+      const archive = unzipSync(
+        new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+      );
+      const document = strFromU8(archive["word/document.xml"]);
+      expect(document).not.toContain("hidden OCR layer");
+      expect(
+        Object.keys(archive).filter((name) => name.startsWith("word/media/")),
+      ).toHaveLength(1);
+      expect(
+        source.pages[0].render.mock.calls[0][0].operationsFilter,
+      ).toBeUndefined();
+      expect(result.warnings).toEqual([
+        { code: "layout-fallback", pages: [1] },
+      ]);
+    },
+  );
+  it("keeps ordinary pages editable while preserving vertical text pages as full-page images", async () => {
+    browserCanvas();
+    const source = fixture(["ordinary page", "vertical page"]);
+    source.pages[1].getTextContent = async () => {
+      const result = content("vertical page");
+      result.styles.body.vertical = true;
+      return result;
+    };
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: manager.start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const document = strFromU8(archive["word/document.xml"]);
+    expect(document).toContain("ordinary page");
+    expect(document).not.toContain("vertical page");
+    expect(source.pages[0].render.mock.calls[0][0].operationsFilter).toBeTypeOf(
+      "function",
+    );
+    expect(
+      source.pages[1].render.mock.calls[0][0].operationsFilter,
+    ).toBeUndefined();
+    expect(result.warnings).toEqual([{ code: "layout-fallback", pages: [2] }]);
+  });
+  it.each([
+    {
+      name: "45 degree rotation",
+      transform: [8.485281, 8.485281, -8.485281, 8.485281, 40, 700],
+    },
+    { name: "text shear", transform: [12, 0, 3, 12, 40, 700] },
+    { name: "horizontal compression", transform: [8, 0, 0, 12, 40, 700] },
+  ])(
+    "preserves $name as an image while leaving ordinary pages editable",
+    async ({ transform }) => {
+      browserCanvas();
+      const source = fixture(["ordinary page", "special geometry"]);
+      source.pages[1].getTextContent = async () =>
+        content("special geometry", transform);
+      const manager = start();
+      const result = await convertPdf(file(), {
+        kind: "word",
+        task: manager.start(),
+      });
+      const archive = unzipSync(
+        new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+      );
+      const document = strFromU8(archive["word/document.xml"]);
+      expect(document).toContain("ordinary page");
+      expect(document).not.toContain("special geometry");
+      expect(
+        source.pages[0].render.mock.calls[0][0].operationsFilter,
+      ).toBeTypeOf("function");
+      expect(
+        source.pages[1].render.mock.calls[0][0].operationsFilter,
+      ).toBeUndefined();
+      expect(result.warnings).toEqual([
+        { code: "layout-fallback", pages: [2] },
+      ]);
+    },
+  );
+  it.each([
+    { name: "quarter turns", transform: [0, 12, -12, 0, 40, 700] },
+    {
+      name: "small matrix rounding errors",
+      transform: [12, 0.001, -0.001, 12.06, 40, 700],
+    },
+  ])(
+    "keeps $name editable and ignores geometry attached only to whitespace",
+    async ({ transform }) => {
+      browserCanvas();
+      const source = fixture(["editable geometry"]);
+      source.pages[0].getTextContent = async () => {
+        const result = content("editable geometry", transform);
+        result.items.push(...content("   ", [8, 2, 3, 12, 40, 680]).items);
+        return result;
+      };
+      const manager = start();
+      const result = await convertPdf(file(), {
+        kind: "word",
+        task: manager.start(),
+      });
+      const archive = unzipSync(
+        new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+      );
+      expect(strFromU8(archive["word/document.xml"])).toContain(
+        "editable geometry",
+      );
+      expect(
+        source.pages[0].render.mock.calls[0][0].operationsFilter,
+      ).toBeTypeOf("function");
+      expect(result.warnings).toEqual([]);
+    },
+  );
+  it.each([
+    { original: "ArialMT", family: "Arial", bold: false, italic: false },
+    { original: "Arial-BoldMT", family: "Arial", bold: true, italic: false },
+    { original: "Arial-ItalicMT", family: "Arial", bold: false, italic: true },
+    {
+      original: "TimesNewRomanPSMT",
+      family: "Times New Roman",
+      bold: false,
+      italic: false,
+    },
+    {
+      original: "ABCDEF+TimesNewRomanPS-BoldItalicMT",
+      family: "Times New Roman",
+      bold: true,
+      italic: true,
+    },
+    {
+      original: "CourierNewPSMT",
+      family: "Courier New",
+      bold: false,
+      italic: false,
+    },
+    {
+      original: "CourierNewPS-BoldMT",
+      family: "Courier New",
+      bold: true,
+      italic: false,
+    },
+  ])(
+    "maps $original to an installed family while retaining its font style",
+    async ({ original, family, bold, italic }) => {
+      browserCanvas();
+      const source = fixture(["font alias"]);
+      source.pages[0].commonObjs.get = () => ({ name: original });
+      const manager = start();
+      const result = await convertPdf(file(), {
+        kind: "word",
+        task: manager.start(),
+      });
+      const archive = unzipSync(
+        new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+      );
+      const document = strFromU8(archive["word/document.xml"]);
+      expect(document).toContain(`w:ascii="${family}"`);
+      expect(document.includes("<w:b/>")).toBe(bold);
+      expect(document.includes("<w:i/>")).toBe(italic);
+      expect(result.warnings).toEqual([]);
+    },
+  );
+  it("preserves mixed colors within one extracted text item as an image", async () => {
+    browserCanvas();
+    const source = fixture(["mixed colors"]);
+    source.pages[0].getOperatorList = async () => ({
+      fnArray: [
+        OPS.setFillRGBColor,
+        OPS.showText,
+        OPS.setFillRGBColor,
+        OPS.showText,
+      ],
+      argsArray: [
+        ["#ff0000"],
+        [[{ unicode: "mixed " }]],
+        ["#0000ff"],
+        [[{ unicode: "colors" }]],
+      ],
+      lastChunk: true,
+      separateAnnots: null,
+    });
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: manager.start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    expect(strFromU8(archive["word/document.xml"])).not.toContain(
+      "mixed colors",
+    );
+    expect(
+      source.pages[0].render.mock.calls[0][0].operationsFilter,
+    ).toBeUndefined();
+    expect(result.warnings).toEqual([{ code: "layout-fallback", pages: [1] }]);
+  });
+  it("preserves pages with unmatched text colors without turning that text black", async () => {
+    browserCanvas();
+    const source = fixture(["extracted text"]);
+    source.pages[0].getOperatorList = async () => ({
+      fnArray: [OPS.showText],
+      argsArray: [[[{ unicode: "different text" }]]],
+      lastChunk: true,
+      separateAnnots: null,
+    });
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: manager.start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    expect(strFromU8(archive["word/document.xml"])).not.toContain(
+      "extracted text",
+    );
+    expect(result.warnings).toEqual([{ code: "layout-fallback", pages: [1] }]);
+  });
+  it.each([
+    { name: "translucent fill", states: [["ca", 0.5]] },
+    { name: "Multiply blend mode", states: [["BM", "multiply"]] },
+    { name: "active soft mask", states: [["SMask", true]] },
+  ])(
+    "preserves $name as an image using the PDF.js setGState parameter structure",
+    async ({ states }) => {
+      browserCanvas();
+      const source = fixture(["composited text"]);
+      source.pages[0].getOperatorList = async () => ({
+        fnArray: [OPS.setGState, OPS.showText],
+        argsArray: [[states], [[{ unicode: "composited text" }]]],
+        lastChunk: true,
+        separateAnnots: null,
+      });
+      const manager = start();
+      const result = await convertPdf(file(), {
+        kind: "word",
+        task: manager.start(),
+      });
+      const archive = unzipSync(
+        new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+      );
+      expect(strFromU8(archive["word/document.xml"])).not.toContain(
+        "composited text",
+      );
+      expect(
+        source.pages[0].render.mock.calls[0][0].operationsFilter,
+      ).toBeUndefined();
+      expect(result.warnings).toEqual([
+        { code: "layout-fallback", pages: [1] },
+      ]);
+    },
+  );
+  it("keeps normal blend mode, opaque fill and disabled soft masks editable", async () => {
+    browserCanvas();
+    const source = fixture(["ordinary compositing"]);
+    source.pages[0].getOperatorList = async () => ({
+      fnArray: [OPS.setGState, OPS.showText],
+      argsArray: [
+        [
+          [
+            ["ca", 1],
+            ["BM", "source-over"],
+            ["SMask", false],
+          ],
+        ],
+        [[{ unicode: "ordinary compositing" }]],
+      ],
+      lastChunk: true,
+      separateAnnots: null,
+    });
+    const manager = start();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: manager.start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    expect(strFromU8(archive["word/document.xml"])).toContain(
+      "ordinary compositing",
+    );
+    expect(source.pages[0].render.mock.calls[0][0].operationsFilter).toBeTypeOf(
+      "function",
+    );
+    expect(result.warnings).toEqual([]);
+  });
+});

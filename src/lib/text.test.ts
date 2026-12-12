@@ -48,4 +48,15 @@ describe("text tools", () => {
       { type: "same", text: "three" },
     ]);
   });
+
+  it("supports old Mac line endings and rejects text above the processing limit", () => {
+    expect(deduplicateLines("one\rtwo\rone")).toBe("one\ntwo");
+    expect(() => formatJson(" ".repeat(1_000_001))).toThrow("1,000,000");
+    expect(() => diffLines("x\n".repeat(5_001), "x")).toThrow("5,000");
+  });
+
+  it("rejects malformed Base64 and invalid UTF-8 rather than corrupting text", () => {
+    expect(() => decodeBase64("%%%")).toThrow();
+    expect(() => decodeBase64("/w==")).toThrow();
+  });
 });

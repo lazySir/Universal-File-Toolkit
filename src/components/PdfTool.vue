@@ -29,6 +29,23 @@ import type {
   PDFDocumentProxy,
   RenderTask,
 } from "pdfjs-dist";
+import {
+  createPdfDocumentCache,
+  createPdfTaskManager,
+  getSafePdfViewport,
+  isPdfCancellation,
+  validatePdfPageCount,
+} from "../lib/pdf-runtime";
+import type { PdfTask } from "../lib/pdf-runtime";
+import {
+  initialPdfMode,
+  initialPdfOcrEnabled,
+  type PdfMode as Mode,
+} from "../lib/pdf-modes";
+import { pdfjsApi, pdfDocumentOptions } from "../lib/pdfjs-loader";
+import { convertPdf } from "../lib/pdf-conversion";
+import type { PdfWordMode, PdfConversionResult } from "../lib/pdf-conversion";
+import type { OcrLanguage } from "../lib/ocr";
 
 interface LocalFile {
   id: string;
@@ -38,8 +55,6 @@ interface OutputFile {
   name: string;
   blob: Blob;
 }
-type Mode = PdfOperation | "preview" | "pdf-to-images";
-
 const props = withDefaults(defineProps<{ tool: string; locale?: string }>(), {
   locale: "zh-CN",
 });
@@ -66,6 +81,47 @@ const labels = computed(() =>
         reorder: "Reorder",
         preview: "Preview",
         pdfImages: "PDF to images",
+        pdfWord: "PDF to Word (DOCX)",
+        pdfText: "PDF to text",
+        wordMode: "Word conversion mode",
+        wordEditable: "Keep layout · editable text",
+        wordReflow: "Easy editing · paragraphs and basic tables",
+        wordAppearance: "Keep appearance · page images",
+        wordOcrLayout: "OCR · keep graphics (scans)",
+        wordOcr: "OCR · text only (approximate layout)",
+        ocrLayoutHint:
+          "Keeps scan graphics and places editable text where the original letters can be safely removed from a uniform background. Text over complex backgrounds stays in the page image and cannot be edited; some pages may remain entirely images. Positions and fonts are approximate. Review each page against the original.",
+        ocrHint:
+          "Recognizes text from page images and approximates its position and font size. Scan backgrounds, photos and table borders are not included. Choose Keep appearance to retain the original page. Review recognition errors before using the result.",
+        useOcr: "Recognize pages without a text layer (OCR)",
+        ocrLanguage: "Recognition language",
+        ocrChineseEnglish: "Simplified Chinese + English",
+        ocrEnglish: "English",
+        ocrLocalHint:
+          "Recognition runs on this device. The first use loads recognition resources from this app; file contents are never uploaded. Up to 10 selected pages per OCR conversion.",
+        ocrProofread:
+          "OCR can misread characters, numbers and reading order. Compare the result with the original and correct errors.",
+        ocrConfidence: "OCR model confidence (not accuracy)",
+        ocrConfidenceHint:
+          "These scores describe the recognition model's confidence, not the percentage of correct text. Check every page against the original.",
+        recognizing: "Recognizing page",
+        editableHint:
+          "Positions text boxes over the original graphics to preserve page layout, columns and table borders. Fonts may substitute; tables are not editable Word tables. For scanned text, choose OCR.",
+        reflowHint:
+          "Rebuilds text as continuous Word paragraphs and recognizes some aligned numeric tables. Text pages omit photos, graphics and original page positions; page count may change. Scans and pages that cannot be safely reconstructed stay as images. Choose Keep layout for page fidelity.",
+        appearanceHint:
+          "Places each page as an image in Word, preserving its appearance. Text cannot be edited or searched in this mode.",
+        conversionRangesHint:
+          "Optional: 1-3, 5. Leave blank for all pages. Up to 50 pages for Word/images, 100 for text per conversion.",
+        ocrRangesHint:
+          "Optional: 1-3, 5. Leave blank for all pages. With OCR enabled, select no more than 10 pages per conversion, including pages that already contain text.",
+        imageType: "Image format",
+        imageScale: "Image resolution",
+        textHint:
+          "Extracts an existing text layer to UTF-8 TXT. Enable OCR to also recognize pages without a text layer.",
+        converting: "Converting page",
+        conversionNote:
+          "Converted locally with page and memory limits. You can cancel at any time. Complex PDFs may need layout adjustments.",
         imagesPdf: "Images to PDF",
         selectPdf: "Select one PDF file",
         selectMany: "Select one or more PDF files",
@@ -79,6 +135,7 @@ const labels = computed(() =>
         orderHint: "List every page once, e.g. 2, 1, 3.",
         run: "Process file",
         working: "Processing locally…",
+        checking: "Checking selected files…",
         cancel: "Cancel",
         previewLabel: "PDF preview",
         page: "Page",
@@ -117,6 +174,47 @@ const labels = computed(() =>
         reorder: "排序",
         preview: "预览",
         pdfImages: "PDF 转图片",
+        pdfWord: "PDF 转 Word（DOCX）",
+        pdfText: "PDF 转文本",
+        wordMode: "Word 转换方式",
+        wordEditable: "保留排版 · 文字可编辑",
+        wordReflow: "便于编辑 · 正文与基础表格",
+        wordAppearance: "保留外观 · 整页图片",
+        wordOcrLayout: "OCR 保留图形（扫描件）",
+        wordOcr: "OCR 文字（近似排版 / 仅文字）",
+        ocrLayoutHint:
+          "保留扫描图形，在均匀背景上可安全清除原文字的区域放入可编辑文字。复杂底图上的文字保留在原图中，无法编辑；部分页面可能整页保留为图片。文字位置和字体为近似恢复，请逐页对照原文检查。",
+        ocrHint:
+          "从页面图片识别文字，近似恢复文字位置和字号。扫描底图、照片与表格线不包含在结果中；需要保留原样请选择「保留外观」。识别结果可能有误，请逐页校对。",
+        useOcr: "自动识别没有文字层的页面（OCR）",
+        ocrLanguage: "识别语言",
+        ocrChineseEnglish: "简体中文 + 英文",
+        ocrEnglish: "英文",
+        ocrLocalHint:
+          "在本机识别。首次使用会从本站加载识别资源，文件内容不会上传。启用 OCR 后每次最多选择 10 页。",
+        ocrProofread:
+          "OCR 可能误识别文字、数字和阅读顺序，请对照原文检查并修正。",
+        ocrConfidence: "OCR 模型置信度（非准确率）",
+        ocrConfidenceHint:
+          "分数表示识别模型的置信程度，不代表文字正确的百分比，请逐页对照原文校对。",
+        recognizing: "正在识别页面",
+        editableHint:
+          "按原位置放置可编辑文本框，保留图片、分栏位置和表格边框。缺少的字体会被替换；表格不会转换成可编辑的 Word 表格。扫描文字可选择 OCR 识别。",
+        reflowHint:
+          "将文字重排为可连续编辑的 Word 段落，识别部分对齐的数字表格。文字页不保留照片、图形和原始位置，页数可能改变；扫描页和无法安全重建的页面保留为图片。需要原始版面请选择「保留排版」。",
+        appearanceHint:
+          "将每页作为图片放入 Word，尽量保持原始外观。此模式中的文字无法编辑或搜索。",
+        conversionRangesHint:
+          "可选，例如 1-3, 5。留空转换全部页面。每次 Word / 图片最多 50 页，文本最多 100 页。",
+        ocrRangesHint:
+          "可选，例如 1-3, 5。留空转换全部页面。启用 OCR 后，每次选择的页面总数最多 10 页，含已有文字层的页面。",
+        imageType: "图片格式",
+        imageScale: "图片分辨率",
+        textHint:
+          "将已有文字层提取为 UTF-8 TXT 文件；开启 OCR 可同时识别没有文字层的页面。",
+        converting: "正在转换页面",
+        conversionNote:
+          "在本地逐页转换，设有页数和内存限制，可随时取消。复杂 PDF 的版式仍可能需要手动调整。",
         imagesPdf: "图片转 PDF",
         selectPdf: "选择一个 PDF 文件",
         selectMany: "选择一个或多个 PDF 文件",
@@ -129,6 +227,7 @@ const labels = computed(() =>
         orderHint: "每页填写一次，例如：2, 1, 3。",
         run: "开始处理",
         working: "正在本地处理…",
+        checking: "正在检查所选文件…",
         cancel: "取消",
         previewLabel: "PDF 预览",
         page: "第",
@@ -150,6 +249,8 @@ const labels = computed(() =>
 );
 
 const modes: { id: Mode; label: string }[] = [
+  { id: "pdf-to-word", label: "pdfWord" },
+  { id: "pdf-to-text", label: "pdfText" },
   { id: "merge", label: "merge" },
   { id: "split", label: "split" },
   { id: "extract", label: "extract" },
@@ -164,33 +265,21 @@ const modeLabel = (mode: Mode) =>
   labels.value[
     modes.find((entry) => entry.id === mode)?.label as keyof typeof labels.value
   ] ?? mode;
-const initialMode = (value: string): Mode => {
-  const slug = value.toLowerCase().replace(/^pdf-/, "").replace(/-/g, "");
-  const map: Record<string, Mode> = {
-    merge: "merge",
-    split: "split",
-    extract: "extract",
-    delete: "delete",
-    deletepages: "delete",
-    rotate: "rotate",
-    reorder: "reorder",
-    preview: "preview",
-    toimage: "pdf-to-images",
-    toimages: "pdf-to-images",
-    pdfimages: "pdf-to-images",
-    imagestopdf: "images-to-pdf",
-    imagetopdf: "images-to-pdf",
-  };
-  return map[slug] ?? "merge";
-};
-
-const mode = ref<Mode>(initialMode(props.tool));
+const mode = ref<Mode>(initialPdfMode(props.tool));
 const files = ref<LocalFile[]>([]);
 const outputs = ref<OutputFile[]>([]);
 const ranges = ref("");
 const order = ref("");
 const angle = ref(90);
+const wordMode = ref<PdfWordMode>("editable");
+const useOcr = ref(initialPdfOcrEnabled(props.tool));
+const ocrLanguage = ref<OcrLanguage>("chi_sim+eng");
+const imageType = ref<"png" | "jpeg">("png");
+const imageScale = ref(1.5);
+const warnings = ref<PdfConversionResult["warnings"]>([]);
+const ocrPages = ref<NonNullable<PdfConversionResult["ocrPages"]>>([]);
 const busy = ref(false);
+const validating = ref(false);
 const progress = ref(0);
 const progressMessage = ref("");
 const error = ref("");
@@ -199,16 +288,113 @@ const pageNumber = ref(1);
 const pageCount = ref(0);
 const zoom = ref(1);
 const canvas = ref<HTMLCanvasElement | null>(null);
-const workerRef = ref<Worker | null>(null);
-const workerCancelRef = ref<(() => void) | null>(null);
-const renderTaskRef = ref<RenderTask | null>(null);
-const pdfLoadingRef = ref<PDFDocumentLoadingTask | null>(null);
-let cachedPdfFile: File | null = null;
-let cachedPdfDocument: PDFDocumentProxy | null = null;
-let previewRun = 0;
+const processingTasks = createPdfTaskManager();
+const previewTasks = createPdfTaskManager();
+const pageOrderTasks = createPdfTaskManager();
+const previewDocuments = createPdfDocumentCache<PDFDocumentProxy, File>(
+  async (file) => {
+    const pdfjs = await pdfjsApi();
+    return pdfjs.getDocument(pdfDocumentOptions(await file.arrayBuffer()));
+  },
+);
+let previousPreviewRender: RenderTask | null = null;
+let inputRevision = 0;
 const inputRef = ref<HTMLInputElement | null>(null);
 
 const isImageMode = computed(() => mode.value === "images-to-pdf");
+const isConversion = computed(() =>
+  ["pdf-to-word", "pdf-to-text", "pdf-to-images"].includes(mode.value),
+);
+const ocrEnabled = computed(
+  () =>
+    (mode.value === "pdf-to-word" &&
+      (wordMode.value === "ocr-layout" || wordMode.value === "ocr")) ||
+    (mode.value === "pdf-to-text" && useOcr.value),
+);
+const warningMessages = computed(() =>
+  warnings.value
+    .filter(
+      (warning) =>
+        mode.value !== "pdf-to-text" ||
+        !["ocr-layout", "ocr-text-only", "ocr-preserved-text"].includes(
+          warning.code,
+        ),
+    )
+    .map((warning) => {
+      const pages = warning.pages.join(", ");
+      if (warning.code === "reflow-layout")
+        return isEnglish.value
+          ? "Pages " +
+              pages +
+              " were rebuilt as flowing paragraphs and basic tables. Photos, graphics and original text positions on these pages are omitted; table recognition is conservative and page count may change. Review the result against the source."
+          : "第 " +
+              pages +
+              " 页已重排为正文段落与基础表格，未保留这些页面的照片、图形和文字原始位置；表格为保守识别，页数可能改变，请对照原文检查。";
+      if (warning.code === "ocr-text-only")
+        return isEnglish.value
+          ? "Pages " +
+              pages +
+              " were recognized with OCR. Text positions and font sizes are approximate; scan backgrounds, photos and table borders are not included. Review the recognized text."
+          : "第 " +
+              pages +
+              " 页已通过 OCR 识别，文字位置和字号为近似恢复，未保留扫描底图、照片和表格线，请校对识别文字。";
+      if (warning.code === "ocr-layout")
+        return isEnglish.value
+          ? "Pages " +
+              pages +
+              " use OCR with scan graphics retained. Editable text replaces only original letters that can be safely removed; its position and font are approximate. Compare the result with the original."
+          : "第 " +
+              pages +
+              " 页已通过 OCR 识别并保留扫描图形，仅在可安全清除原文字的位置放入可编辑文字；文字位置和字体为近似恢复，请对照原文检查。";
+      if (warning.code === "ocr-preserved-text")
+        return isEnglish.value
+          ? "Some text on pages " +
+              pages +
+              " could not be safely separated from its background and stays in the original page image. That text cannot be edited; a page may remain entirely an image. No duplicate text was added over it."
+          : "第 " +
+              pages +
+              " 页有文字无法与背景安全分离，已保留在原页面图片中，这些文字不可编辑，页面可能整页为图片；未在原文字上叠加识别文字。";
+      if (warning.code === "ocr-low-confidence")
+        return isEnglish.value
+          ? "OCR confidence is low on pages " +
+              pages +
+              ". Check the recognized text against the original, especially numbers and names."
+          : "第 " +
+              pages +
+              " 页的 OCR 识别可信度较低，请对照原文检查文字，尤其是数字和姓名。";
+      if (warning.code === "ocr-empty")
+        return isEnglish.value
+          ? "OCR found no readable text on pages " +
+              pages +
+              ". Check their content and image clarity, or try another recognition language."
+          : "第 " +
+              pages +
+              " 页未识别到可读文字，请检查页面内容和清晰度，或尝试其他识别语言。";
+      if (warning.code === "layout-fallback")
+        return isEnglish.value
+          ? "Pages " +
+              pages +
+              " contain text drawing, clipping, layer visibility, annotations, overlap, positioning or colors that cannot be reliably recreated as editable text. They are kept as images to preserve their appearance; their text is not editable."
+          : "第 " +
+              pages +
+              " 页的文字绘制、裁剪、图层可见性、批注、遮挡关系、位置变换或颜色无法可靠还原为可编辑文字，为保持外观已保留为图片，其中的文字不可编辑。";
+      if (mode.value === "pdf-to-text")
+        return isEnglish.value
+          ? "No text layer on pages " +
+              pages +
+              ". Their content is absent from TXT; OCR is required."
+          : "第 " +
+              pages +
+              " 页没有文字层，其内容未包含在 TXT 中，需要 OCR 识别。";
+      return isEnglish.value
+        ? "No editable text on pages " +
+            pages +
+            ". These pages are kept as images; OCR is required to edit their text."
+        : "第 " +
+            pages +
+            " 页没有可编辑文字，已保留为页面图片；编辑其中的文字需要 OCR。";
+    }),
+);
 const isMultiPdf = computed(() => mode.value === "merge");
 const accept = computed(() =>
   isImageMode.value
@@ -226,6 +412,7 @@ const canProcess = computed(
   () =>
     files.value.length > 0 &&
     !busy.value &&
+    !validating.value &&
     (mode.value !== "merge" || files.value.length > 1),
 );
 const activePdf = computed(
@@ -240,8 +427,13 @@ const activePdf = computed(
 watch(
   () => props.tool,
   (value) => {
-    mode.value = initialMode(value);
+    cancelWork();
+    setMode(initialPdfMode(value));
+    useOcr.value = initialPdfOcrEnabled(value);
+    wordMode.value = "editable";
+    ocrLanguage.value = "chi_sim+eng";
     resetResult();
+    ranges.value = "";
   },
 );
 watch(
@@ -252,21 +444,29 @@ watch(
 );
 watch(
   [mode, activePdf],
-  async () => {
+  () => {
     pageNumber.value = 1;
     pageCount.value = 0;
-    if (mode.value === "preview" && activePdf.value) await renderPreview();
+    if (mode.value === "preview" && activePdf.value) void renderPreview();
+    if (mode.value === "reorder" && activePdf.value) void refreshPageOrder();
   },
   { flush: "post" },
 );
-watch([pageNumber, zoom], () => {
-  if (mode.value === "preview" && activePdf.value) void renderPreview();
-});
+watch(
+  [pageNumber, zoom],
+  () => {
+    if (mode.value === "preview" && activePdf.value) void renderPreview();
+  },
+  { flush: "post" },
+);
 
 function resetResult() {
   outputs.value = [];
+  warnings.value = [];
+  ocrPages.value = [];
   error.value = "";
   progress.value = 0;
+  progressMessage.value = "";
 }
 function isPdf(file: File) {
   return (
@@ -274,6 +474,7 @@ function isPdf(file: File) {
   );
 }
 function setMode(next: Mode) {
+  if (next === mode.value) return;
   cancelWork();
   if ((mode.value === "images-to-pdf") !== (next === "images-to-pdf"))
     files.value = [];
@@ -283,67 +484,87 @@ function setMode(next: Mode) {
   resetResult();
   ranges.value = "";
   order.value = "";
-  if (next === "preview" && activePdf.value) void renderPreview();
-  if (next === "reorder" && activePdf.value) void refreshPageOrder();
+  useOcr.value = false;
+  wordMode.value = "editable";
 }
 
 async function addFiles(list: FileList | File[]) {
+  cancelWork();
+  const revision = inputRevision;
+  const imageMode = isImageMode.value;
+  validating.value = true;
   error.value = "";
-  const picked = Array.from(list);
-  if (files.value.length + picked.length > 20) {
-    error.value = isEnglish.value
-      ? "Choose no more than 20 files at once."
-      : "一次最多选择 20 个文件。";
-    return;
-  }
-  const accepted: LocalFile[] = [];
-  for (const file of picked) {
-    if (!file.size || file.size > 50 * 1024 * 1024) {
+  try {
+    const picked = Array.from(list);
+    if (files.value.length + picked.length > 20) {
       error.value = isEnglish.value
-        ? file.name + " is empty or larger than 50 MB."
-        : file.name + " 为空或超过 50 MB。";
-      continue;
+        ? "Choose no more than 20 files at once."
+        : "一次最多选择 20 个文件。";
+      return;
     }
-    if (isImageMode.value) {
-      const imageType = await identifyImageType(file);
-      if (!["image/png", "image/jpeg"].includes(imageType ?? "")) {
+    const accepted: LocalFile[] = [];
+    for (const file of picked) {
+      if (!file.size || file.size > 50 * 1024 * 1024) {
         error.value = isEnglish.value
-          ? "Images to PDF currently accepts PNG and JPEG files."
-          : "图片转 PDF 目前支持 PNG 和 JPEG 文件。";
+          ? file.name + " is empty or larger than 50 MB."
+          : file.name + " 为空或超过 50 MB。";
         continue;
       }
-    } else {
-      const header = new TextDecoder().decode(
-        await file.slice(0, 1024).arrayBuffer(),
-      );
-      if (!isPdf(file) || !header.includes("%PDF-")) {
-        error.value = isEnglish.value
-          ? file.name + " is not a valid PDF."
-          : file.name + " 不是有效的 PDF 文件。";
-        continue;
+      if (imageMode) {
+        const imageType = await identifyImageType(file);
+        if (revision !== inputRevision) return;
+        if (!["image/png", "image/jpeg"].includes(imageType ?? "")) {
+          error.value = isEnglish.value
+            ? "Images to PDF currently accepts PNG and JPEG files."
+            : "图片转 PDF 目前支持 PNG 和 JPEG 文件。";
+          continue;
+        }
+      } else {
+        const header = new TextDecoder().decode(
+          await file.slice(0, 1024).arrayBuffer(),
+        );
+        if (revision !== inputRevision) return;
+        if (!isPdf(file) || !header.includes("%PDF-")) {
+          error.value = isEnglish.value
+            ? file.name + " is not a valid PDF."
+            : file.name + " 不是有效的 PDF 文件。";
+          continue;
+        }
       }
+      accepted.push({
+        id: crypto.randomUUID?.() ?? String(Date.now()) + Math.random(),
+        file,
+      });
+      if (revision !== inputRevision) return;
     }
-    accepted.push({
-      id: crypto.randomUUID?.() ?? String(Date.now()) + Math.random(),
-      file,
-    });
+    if (revision !== inputRevision) return;
+    if (accepted.length)
+      files.value =
+        isMultiPdf.value || isImageMode.value
+          ? [...files.value, ...accepted]
+          : [accepted[0]];
+    outputs.value = [];
+    warnings.value = [];
+    ocrPages.value = [];
+    progress.value = 0;
+    progressMessage.value = "";
+  } catch {
+    if (revision !== inputRevision) return;
+    error.value = isEnglish.value
+      ? "The selected file could not be read. Choose it again or try another file."
+      : "无法读取所选文件，请重新选择或尝试其他文件。";
+  } finally {
+    if (revision === inputRevision) validating.value = false;
   }
-  if (accepted.length)
-    files.value =
-      isMultiPdf.value || isImageMode.value
-        ? [...files.value, ...accepted]
-        : [accepted[0]];
-  resetResult();
-  if (mode.value === "preview") await renderPreview();
-  if (mode.value === "reorder") await refreshPageOrder();
 }
 
 function removeFile(id: string) {
+  cancelWork();
   files.value = files.value.filter((entry) => entry.id !== id);
   resetResult();
-  if (mode.value === "preview" && activePdf.value) void renderPreview();
 }
 function clearFiles() {
+  cancelWork();
   files.value = [];
   resetResult();
   pageCount.value = 0;
@@ -354,121 +575,189 @@ function onDrop(event: DragEvent) {
 }
 
 async function refreshPageOrder() {
-  if (!activePdf.value) return;
+  const inputPdf = activePdf.value;
+  if (!inputPdf) return;
+  const task = pageOrderTasks.start();
+  let loading: PDFDocumentLoadingTask | undefined;
   try {
-    const pdfjs = await pdfjsApi();
-    const loading = pdfjs.getDocument({
-      data: await activePdf.value.arrayBuffer(),
-    });
-    const pdf = await loading.promise;
+    const pdfjs = await task.wait(pdfjsApi());
+    const data = await task.wait(inputPdf.arrayBuffer());
+    task.assertCurrent();
+    loading = pdfjs.getDocument(pdfDocumentOptions(data));
+    const cancelLoading = () => {
+      void loading?.destroy().catch(() => undefined);
+    };
+    task.onCancel(cancelLoading);
+    const pdf = await task.wait(loading.promise);
+    task.assertCurrent();
+    validatePdfPageCount(pdf.numPages, "document");
     order.value = Array.from(
       { length: pdf.numPages },
       (_, index) => index + 1,
     ).join(", ");
-    await loading.destroy();
-  } catch {
-    /* Processing will show a clear parser error. */
+  } catch (reason) {
+    if (task.ownsState() && !isPdfCancellation(reason))
+      error.value = pdfErrorMessage(reason);
+  } finally {
+    void loading?.destroy().catch(() => undefined);
+    task.finish();
   }
 }
 
 async function runWorker(
+  task: PdfTask,
   operation: PdfOperation,
   options: PdfWorkerRequest["options"],
+  inputFiles: File[],
 ) {
-  busy.value = true;
-  error.value = "";
-  outputs.value = [];
-  progress.value = 0;
+  task.assertCurrent();
   const worker = new Worker(
     new URL("../workers/pdf.worker.ts", import.meta.url),
     { type: "module" },
   );
-  workerRef.value = worker;
+  const cancelWorker = task.onCancel(() => worker.terminate());
   const id = crypto.randomUUID?.() ?? String(Date.now());
   const request: PdfWorkerRequest = {
     id,
     operation,
-    files: files.value.map((entry) => entry.file),
+    files: inputFiles,
     options,
   };
-  await new Promise<void>((resolve, reject) => {
-    workerCancelRef.value = () =>
-      reject(new DOMException("Cancelled", "AbortError"));
-    worker.onmessage = (event: MessageEvent<PdfWorkerResponse>) => {
-      const response = event.data;
-      if (response.id !== id) return;
-      if (response.type === "progress") {
-        progress.value = response.progress;
-        progressMessage.value = response.message;
-      }
-      if (response.type === "success") {
-        outputs.value = response.outputs.map((result) => ({
-          name: result.name,
-          blob: new Blob([result.buffer], { type: result.mimeType }),
-        }));
-        resolve();
-      }
-      if (response.type === "error") reject(new Error(response.message));
-    };
-    worker.onerror = (event) =>
-      reject(
-        new Error(event.message || "The PDF worker stopped unexpectedly."),
-      );
-    worker.postMessage(
-      request,
-      options.imageBytes?.map((buffer) => buffer) ?? [],
+  try {
+    return await task.wait(
+      new Promise<OutputFile[]>((resolve, reject) => {
+        worker.onmessage = (event: MessageEvent<PdfWorkerResponse>) => {
+          const response = event.data;
+          if (!task.isCurrent() || response.id !== id) return;
+          if (response.type === "progress") {
+            progress.value = response.progress;
+            progressMessage.value = response.message;
+          }
+          if (response.type === "success") {
+            resolve(
+              response.outputs.map((result) => ({
+                name: result.name,
+                blob: new Blob([result.buffer], { type: result.mimeType }),
+              })),
+            );
+          }
+          if (response.type === "error") reject(new Error(response.message));
+        };
+        worker.onerror = (event) =>
+          reject(
+            new Error(event.message || "The PDF worker stopped unexpectedly."),
+          );
+        worker.postMessage(
+          request,
+          options.imageBytes?.map((buffer) => buffer) ?? [],
+        );
+      }),
     );
-  })
-    .catch((reason: unknown) => {
-      if (!(reason instanceof DOMException && reason.name === "AbortError"))
-        error.value =
-          reason instanceof Error
-            ? reason.message
-            : "The PDF could not be processed.";
-    })
-    .finally(() => {
-      workerCancelRef.value = null;
-      worker.terminate();
-      if (workerRef.value === worker) workerRef.value = null;
-      busy.value = false;
-    });
+  } finally {
+    cancelWorker();
+    worker.onmessage = null;
+    worker.onerror = null;
+    worker.terminate();
+  }
 }
 
 async function processPdf() {
   if (!canProcess.value) return;
+  const task = processingTasks.start(ocrEnabled.value ? 300_000 : undefined);
+  const selectedMode = mode.value;
+  const inputFiles = files.value.map((entry) => entry.file);
   resetResult();
-  if (mode.value === "pdf-to-images") {
-    await renderPdfImages();
-    return;
+  busy.value = true;
+  try {
+    let result: OutputFile[];
+    if (
+      selectedMode === "pdf-to-word" ||
+      selectedMode === "pdf-to-text" ||
+      selectedMode === "pdf-to-images"
+    ) {
+      const conversion = await convertPdf(inputFiles[0], {
+        kind:
+          selectedMode === "pdf-to-word"
+            ? "word"
+            : selectedMode === "pdf-to-text"
+              ? "text"
+              : "images",
+        wordMode: wordMode.value,
+        ranges: ranges.value,
+        imageType: imageType.value,
+        scale: imageScale.value,
+        ocr: ocrEnabled.value ? { language: ocrLanguage.value } : undefined,
+        task,
+        onProgress: (percent, current, total) => {
+          if (!task.isCurrent()) return;
+          progress.value = percent;
+          progressMessage.value =
+            labels.value.converting + " " + current + " / " + total;
+        },
+        onOcrProgress: (percent, current, total, overallPercent) => {
+          if (!task.isCurrent()) return;
+          progress.value = overallPercent;
+          progressMessage.value = isEnglish.value
+            ? labels.value.recognizing +
+              " " +
+              current +
+              " · " +
+              percent +
+              "%" +
+              " (" +
+              total +
+              " selected pages)"
+            : labels.value.recognizing +
+              " " +
+              current +
+              " · " +
+              percent +
+              "%" +
+              "（本次选择 " +
+              total +
+              " 页）";
+        },
+      });
+      task.assertCurrent();
+      result = conversion.outputs;
+      warnings.value = conversion.warnings;
+      ocrPages.value = conversion.ocrPages ?? [];
+    } else {
+      const options: PdfWorkerRequest["options"] = {
+        ranges: ranges.value,
+        angle: angle.value,
+        order: order.value,
+      };
+      if (selectedMode === "images-to-pdf") {
+        options.imageBytes = await task.wait(
+          Promise.all(inputFiles.map((file) => file.arrayBuffer())),
+        );
+      }
+      result = await runWorker(
+        task,
+        selectedMode as PdfOperation,
+        options,
+        inputFiles,
+      );
+    }
+    task.assertCurrent();
+    outputs.value = result;
+  } catch (reason) {
+    if (task.ownsState() && !isPdfCancellation(reason))
+      error.value = pdfErrorMessage(reason);
+  } finally {
+    if (task.ownsState()) busy.value = false;
+    task.finish();
   }
-  if (mode.value === "images-to-pdf") {
-    await runWorker("images-to-pdf", {
-      imageBytes: await Promise.all(
-        files.value.map(async ({ file }) => {
-          const bytes = await file.arrayBuffer();
-          return bytes;
-        }),
-      ),
-    });
-    return;
-  }
-  const operation = mode.value as PdfOperation;
-  await runWorker(operation, {
-    ranges: ranges.value,
-    angle: angle.value,
-    order: order.value,
-  });
 }
 
 function cancelWork() {
-  workerCancelRef.value?.();
-  workerCancelRef.value = null;
-  workerRef.value?.terminate();
-  workerRef.value = null;
-  renderTaskRef.value?.cancel();
-  renderTaskRef.value = null;
-  void pdfLoadingRef.value?.destroy();
-  pdfLoadingRef.value = null;
+  inputRevision += 1;
+  validating.value = false;
+  processingTasks.cancel();
+  previewTasks.cancel();
+  pageOrderTasks.cancel();
+  previewDocuments.clear();
   if (busy.value) {
     busy.value = false;
     progress.value = 0;
@@ -476,140 +765,120 @@ function cancelWork() {
   }
 }
 
-async function pdfjsApi() {
-  const pdfjs = await import("pdfjs-dist");
-  const workerUrl = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
-  pdfjs.GlobalWorkerOptions.workerSrc = workerUrl.default;
-  return pdfjs;
+function pdfErrorMessage(reason: unknown) {
+  const code =
+    reason && typeof reason === "object" && "code" in reason
+      ? reason.code
+      : undefined;
+  if (code === "no-text" && ocrEnabled.value)
+    return isEnglish.value
+      ? "OCR found no readable text. Try a clearer scan, another recognition language or a different page range. To preserve the original page in Word, choose Keep appearance."
+      : "OCR 未识别到可读文字，请使用更清晰的扫描件、尝试其他识别语言，或调整页码范围。需要保留原页面时，可选择「保留外观」导出 Word。";
+  if (code === "no-text")
+    return isEnglish.value
+      ? "No text layer was found. For scanned PDFs, choose OCR to recognize editable text, or Keep appearance to preserve the page in Word."
+      : "未找到文字层。扫描版 PDF 可选择 OCR 识别文字；需要保留原页面时，可选择「保留外观」导出 Word。";
+  if (code === "ocr-page-limit")
+    return isEnglish.value
+      ? "With OCR enabled, select no more than 10 pages per conversion, including pages with an existing text layer. Use page ranges to convert in batches."
+      : "启用 OCR 后，每次选择的页面总数最多 10 页，含已有文字层的页面。请填写页码范围分批转换。";
+  if (code === "ocr-unavailable")
+    return isEnglish.value
+      ? "Recognition resources could not be loaded. Check your connection and reload this page. Your file was not uploaded."
+      : "无法加载文字识别资源，请检查网络并刷新页面后重试。文件内容未上传。";
+  if (code === "ocr-failed")
+    return isEnglish.value
+      ? "Text recognition failed. Try fewer pages, a clearer scan or another recognition language. You can use Keep appearance to retain the original in Word."
+      : "文字识别失败，请减少页数、使用更清晰的扫描件，或尝试其他识别语言。需要保留原样时，可选择「保留外观」导出 Word。";
+  if (code === "ocr-result-limit")
+    return isEnglish.value
+      ? "The recognition result is too large. Try a page with less text or convert a smaller page range."
+      : "文字识别结果过大，请尝试文字量较少的页面，或缩小页码范围后重试。";
+  if (code === "ocr-invalid-result")
+    return isEnglish.value
+      ? "The recognition engine returned invalid text positions. Try a clearer scan or another page."
+      : "识别引擎返回的文字位置数据无效，请使用更清晰的扫描件，或尝试其他页面。";
+  if (code === "page-limit")
+    return isEnglish.value
+      ? "Choose a smaller page range: up to 50 pages for Word/images or 100 for text per conversion."
+      : "请缩小页码范围：每次 Word / 图片最多转换 50 页，文本最多 100 页。";
+  if (code === "memory-limit")
+    return isEnglish.value
+      ? "This conversion exceeds the memory limit. Select fewer pages or a lower image resolution."
+      : "此次转换超出内存限制，请减少页面数量或降低图片分辨率。";
+  if (reason instanceof Error && reason.name === "PasswordException")
+    return isEnglish.value
+      ? "This PDF requires a password. Unlock it before converting."
+      : "此 PDF 设有密码，请解锁后再转换。";
+  if (reason instanceof Error && reason.name === "InvalidPDFException")
+    return isEnglish.value
+      ? "This PDF is damaged or invalid. Try another file."
+      : "此 PDF 已损坏或格式无效，请尝试其他文件。";
+  if (reason instanceof Error && reason.name === "TimeoutError")
+    return isEnglish.value
+      ? "PDF processing timed out. Try a smaller file or fewer pages."
+      : "PDF 处理超时，请使用更小的文件或减少页数后重试。";
+  return reason instanceof Error
+    ? reason.message
+    : isEnglish.value
+      ? "The PDF could not be processed. Try another file."
+      : "无法处理此 PDF，请尝试其他文件。";
 }
 
 async function renderPreview() {
   const inputPdf = activePdf.value;
-  if (!inputPdf || !canvas.value) return;
-  const run = ++previewRun;
-  renderTaskRef.value?.cancel();
-  await pdfLoadingRef.value?.destroy();
+  const target = canvas.value;
+  if (!inputPdf || !target) return;
+  const task = previewTasks.start();
+  let render: RenderTask | undefined;
   try {
-    let pdf = cachedPdfDocument;
-    if (!pdf || cachedPdfFile !== inputPdf) {
-      await pdfLoadingRef.value?.destroy();
-      cachedPdfDocument = null;
-      cachedPdfFile = null;
-      const pdfjs = await pdfjsApi();
-      if (run !== previewRun) return;
-      const loadingTask = pdfjs.getDocument({
-        data: await inputPdf.arrayBuffer(),
-      });
-      pdfLoadingRef.value = loadingTask;
-      pdf = await loadingTask.promise;
-      cachedPdfDocument = pdf;
-      cachedPdfFile = inputPdf;
-    }
-    if (run !== previewRun) return;
+    // PDF.js requires the prior render to settle before reusing its canvas.
+    if (previousPreviewRender)
+      await task.wait(previousPreviewRender.promise.catch(() => undefined));
+    const pdf = await task.wait(previewDocuments.get(inputPdf));
+    task.assertCurrent();
+    validatePdfPageCount(pdf.numPages, "document");
     pageCount.value = pdf.numPages;
-    const page = await pdf.getPage(Math.min(pageNumber.value, pdf.numPages));
-    const viewport = page.getViewport({ scale: zoom.value });
-    const target = canvas.value;
-    if (!target) return;
+    const page = await task.wait(
+      pdf.getPage(Math.min(pageNumber.value, pdf.numPages)),
+    );
+    task.assertCurrent();
+    const viewport = getSafePdfViewport(page, zoom.value);
     target.width = Math.ceil(viewport.width);
     target.height = Math.ceil(viewport.height);
     const context = target.getContext("2d");
     if (!context)
       throw new Error("Canvas preview is unavailable in this browser.");
-    const task = page.render({
+    render = page.render({
       canvas: target,
       canvasContext: context,
       viewport,
     });
-    renderTaskRef.value = task;
-    await task.promise;
+    previousPreviewRender = render;
+    const stopRender = task.onCancel(() => render?.cancel());
+    await task.wait(render.promise);
+    stopRender();
+    task.assertCurrent();
   } catch (reason) {
-    if (
-      reason instanceof Error &&
-      reason.name !== "RenderingCancelledException" &&
-      reason.name !== "AbortException"
-    )
-      error.value = isEnglish.value
-        ? "Preview failed. The PDF may be damaged or encrypted."
-        : "预览失败。PDF 可能已损坏或设有密码。";
-  }
-}
-
-async function canvasBlob(target: HTMLCanvasElement) {
-  return new Promise<Blob>((resolve, reject) =>
-    target.toBlob(
-      (blob) =>
-        blob ? resolve(blob) : reject(new Error("Image export failed.")),
-      "image/png",
-    ),
-  );
-}
-
-async function renderPdfImages() {
-  const inputPdf = activePdf.value;
-  if (!inputPdf) return;
-  busy.value = true;
-  error.value = "";
-  outputs.value = [];
-  progress.value = 0;
-  let loading: PDFDocumentLoadingTask | undefined;
-  try {
-    const pdfjs = await pdfjsApi();
-    loading = pdfjs.getDocument({ data: await inputPdf.arrayBuffer() });
-    pdfLoadingRef.value = loading;
-    const pdf = await loading.promise;
-    if (pdf.numPages > 50)
-      throw new Error(
-        isEnglish.value
-          ? "For safety, export is limited to 50 pages at a time."
-          : "为保护设备性能，每次最多导出 50 页。",
-      );
-    const result: OutputFile[] = [];
-    for (let index = 1; index <= pdf.numPages; index += 1) {
-      if (!busy.value) return;
-      const page = await pdf.getPage(index);
-      const viewport = page.getViewport({ scale: 1.5 });
-      const target = document.createElement("canvas");
-      target.width = Math.ceil(viewport.width);
-      target.height = Math.ceil(viewport.height);
-      const context = target.getContext("2d");
-      if (!context)
-        throw new Error("Canvas export is unavailable in this browser.");
-      const render = page.render({
-        canvas: target,
-        canvasContext: context,
-        viewport,
-      });
-      renderTaskRef.value = render;
-      await render.promise;
-      result.push({
-        name: sanitizeFileName(
-          inputPdf.name.replace(/\.pdf$/i, "") +
-            "-page-" +
-            String(index).padStart(3, "0") +
-            ".png",
-        ),
-        blob: await canvasBlob(target),
-      });
-      target.width = 0;
-      target.height = 0;
-      progress.value = Math.round((index / pdf.numPages) * 100);
-      progressMessage.value =
-        (isEnglish.value ? "Rendering page " : "正在渲染第 ") +
-        index +
-        " / " +
-        pdf.numPages;
-    }
-    outputs.value = result;
-  } catch (reason) {
-    if (busy.value)
+    if (task.ownsState() && !isPdfCancellation(reason)) {
+      if (reason instanceof Error && reason.name === "TimeoutError")
+        previewDocuments.clear();
       error.value =
-        reason instanceof Error ? reason.message : "PDF image export failed.";
+        reason instanceof Error && reason.name === "TimeoutError"
+          ? pdfErrorMessage(reason)
+          : isEnglish.value
+            ? "Preview failed. The PDF may be damaged or encrypted."
+            : "预览失败。PDF 可能已损坏或设有密码。";
+    }
   } finally {
-    await loading?.destroy();
-    if (pdfLoadingRef.value === loading) pdfLoadingRef.value = null;
-    renderTaskRef.value = null;
-    busy.value = false;
+    if (render) {
+      void render.promise
+        .catch(() => undefined)
+        .then(() => {
+          if (previousPreviewRender === render) previousPreviewRender = null;
+        });
+    }
+    task.finish();
   }
 }
 
@@ -619,6 +888,7 @@ function moveFile(index: number, delta: number) {
   const next = [...files.value];
   [next[index], next[target]] = [next[target], next[index]];
   files.value = next;
+  resetResult();
 }
 function downloadOutput(output: OutputFile) {
   downloadBlob(output.blob, output.name);
@@ -736,6 +1006,9 @@ onBeforeUnmount(() => {
           >
         </button>
 
+        <p v-if="validating" class="field-hint" role="status">
+          {{ labels.checking }}
+        </p>
         <div
           v-if="files.length"
           class="file-list"
@@ -754,7 +1027,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :aria-label="isEnglish ? 'Move file up' : '上移文件'"
-                :disabled="index === 0"
+                :disabled="busy || index === 0"
                 @click="moveFile(index, -1)"
               >
                 <ArrowUp :size="15" />
@@ -762,7 +1035,7 @@ onBeforeUnmount(() => {
               <button
                 type="button"
                 :aria-label="isEnglish ? 'Move file down' : '下移文件'"
-                :disabled="index === files.length - 1"
+                :disabled="busy || index === files.length - 1"
                 @click="moveFile(index, 1)"
               >
                 <ArrowDown :size="15" />
@@ -785,7 +1058,8 @@ onBeforeUnmount(() => {
             mode === 'split' ||
             mode === 'extract' ||
             mode === 'delete' ||
-            mode === 'rotate'
+            mode === 'rotate' ||
+            isConversion
           "
           class="options"
         >
@@ -795,17 +1069,130 @@ onBeforeUnmount(() => {
           <input
             id="pdf-ranges"
             v-model="ranges"
+            :disabled="busy"
+            @input="resetResult"
             class="text-input"
             type="text"
             placeholder="1-3, 5"
           />
           <p class="field-hint">
-            {{ mode === "rotate" ? labels.rotateRangeHint : labels.rangesHint }}
+            {{
+              isConversion
+                ? ocrEnabled
+                  ? labels.ocrRangesHint
+                  : labels.conversionRangesHint
+                : mode === "rotate"
+                  ? labels.rotateRangeHint
+                  : labels.rangesHint
+            }}
+          </p>
+        </div>
+        <div v-if="mode === 'pdf-to-word'" class="options">
+          <label class="field-label" for="pdf-word-mode">{{
+            labels.wordMode
+          }}</label>
+          <select
+            id="pdf-word-mode"
+            v-model="wordMode"
+            class="text-input"
+            :disabled="busy"
+            @change="resetResult"
+          >
+            <option value="editable">{{ labels.wordEditable }}</option>
+            <option value="reflow">{{ labels.wordReflow }}</option>
+            <option value="appearance">{{ labels.wordAppearance }}</option>
+            <option value="ocr-layout">{{ labels.wordOcrLayout }}</option>
+            <option value="ocr">{{ labels.wordOcr }}</option>
+          </select>
+          <p class="field-hint">
+            {{
+              wordMode === "editable"
+                ? labels.editableHint
+                : wordMode === "reflow"
+                  ? labels.reflowHint
+                  : wordMode === "ocr-layout"
+                    ? labels.ocrLayoutHint
+                    : wordMode === "ocr"
+                      ? labels.ocrHint
+                      : labels.appearanceHint
+            }}
+          </p>
+        </div>
+        <div v-if="mode === 'pdf-to-text'" class="options">
+          <p class="field-hint">{{ labels.textHint }}</p>
+          <label class="ocr-toggle" for="pdf-use-ocr">
+            <input
+              id="pdf-use-ocr"
+              v-model="useOcr"
+              type="checkbox"
+              :disabled="busy"
+              @change="resetResult"
+            />
+            <span>{{ labels.useOcr }}</span>
+          </label>
+        </div>
+        <div v-if="ocrEnabled" class="options ocr-options">
+          <label class="field-label" for="pdf-ocr-language">{{
+            labels.ocrLanguage
+          }}</label>
+          <select
+            id="pdf-ocr-language"
+            v-model="ocrLanguage"
+            class="text-input"
+            :disabled="busy"
+            @change="resetResult"
+          >
+            <option value="chi_sim+eng">{{ labels.ocrChineseEnglish }}</option>
+            <option value="eng">{{ labels.ocrEnglish }}</option>
+          </select>
+          <p class="field-hint">{{ labels.ocrLocalHint }}</p>
+          <p class="field-hint">{{ labels.ocrProofread }}</p>
+        </div>
+        <div v-if="mode === 'pdf-to-images'" class="options">
+          <label class="field-label" for="pdf-image-type">{{
+            labels.imageType
+          }}</label>
+          <select
+            id="pdf-image-type"
+            v-model="imageType"
+            class="text-input"
+            :disabled="busy"
+            @change="resetResult"
+          >
+            <option value="png">PNG</option>
+            <option value="jpeg">JPEG</option>
+          </select>
+          <label class="field-label resolution-label" for="pdf-image-scale">{{
+            labels.imageScale
+          }}</label>
+          <select
+            id="pdf-image-scale"
+            v-model.number="imageScale"
+            class="text-input"
+            :disabled="busy"
+            @change="resetResult"
+          >
+            <option :value="1">72 DPI</option>
+            <option :value="1.5">108 DPI</option>
+            <option :value="2">144 DPI</option>
+          </select>
+          <p class="field-hint">
+            {{
+              isEnglish
+                ? "Oversized pages are downscaled to fit the memory limit."
+                : "超大页面会自动降低分辨率，以控制内存占用。"
+            }}
           </p>
         </div>
         <div v-if="mode === 'rotate'" class="options compact-options">
           <label class="field-label" for="pdf-angle">{{ labels.angle }}</label>
-          <select id="pdf-angle" v-model.number="angle" class="text-input">
+          <select
+            id="pdf-angle"
+            v-model.number="angle"
+            class="text-input"
+            :disabled="busy"
+            @change="resetResult"
+          >
             <option :value="90">90°</option>
             <option :value="180">180°</option>
             <option :value="270">270°</option>
@@ -819,6 +1206,8 @@ onBeforeUnmount(() => {
             class="text-input"
             type="text"
             placeholder="2, 1, 3"
+            :disabled="busy"
+            @input="resetResult"
           />
           <p class="field-hint">{{ labels.orderHint }}</p>
         </div>
@@ -834,9 +1223,13 @@ onBeforeUnmount(() => {
             <span v-else>{{
               mode === "pdf-to-images"
                 ? labels.pdfImages
-                : mode === "images-to-pdf"
-                  ? labels.imagesPdf
-                  : labels.run
+                : mode === "pdf-to-word"
+                  ? labels.pdfWord
+                  : mode === "pdf-to-text"
+                    ? labels.pdfText
+                    : mode === "images-to-pdf"
+                      ? labels.imagesPdf
+                      : labels.run
             }}</span>
           </button>
           <button
@@ -858,7 +1251,7 @@ onBeforeUnmount(() => {
           {{ labels.previewHelp }}
         </p>
         <p v-if="mode !== 'preview'" class="processing-note">
-          {{ labels.processingNote }}
+          {{ isConversion ? labels.conversionNote : labels.processingNote }}
         </p>
 
         <div v-if="busy" class="progress-box" role="status" aria-live="polite">
@@ -897,7 +1290,7 @@ onBeforeUnmount(() => {
                   {{ pageCount || "—" }}</span
                 ><button
                   type="button"
-                  :disabled="pageCount > 0 && pageNumber >= pageCount"
+                  :disabled="pageCount === 0 || pageNumber >= pageCount"
                   :aria-label="isEnglish ? 'Next page' : '下一页'"
                   @click="pageNumber++"
                 >
@@ -926,6 +1319,39 @@ onBeforeUnmount(() => {
           </div>
         </template>
         <template v-else-if="outputs.length">
+          <p
+            v-if="mode === 'pdf-to-text' && useOcr"
+            class="conversion-warning"
+            role="status"
+          >
+            {{ labels.ocrProofread }}
+          </p>
+          <div
+            v-for="message in warningMessages"
+            :key="message"
+            class="conversion-warning"
+            role="status"
+          >
+            {{ message }}
+          </div>
+          <section
+            v-if="ocrPages.length"
+            class="ocr-confidence"
+            :aria-label="labels.ocrConfidence"
+          >
+            <strong>{{ labels.ocrConfidence }}</strong>
+            <p class="field-hint">{{ labels.ocrConfidenceHint }}</p>
+            <ul class="ocr-score-list">
+              <li v-for="page in ocrPages" :key="page.number">
+                <span>{{
+                  isEnglish
+                    ? "Page " + page.number
+                    : "第 " + page.number + " 页"
+                }}</span>
+                <strong>{{ Math.round(page.confidence) }}%</strong>
+              </li>
+            </ul>
+          </section>
           <div class="panel-heading">
             <div>
               <p class="eyebrow">{{ labels.done }}</p>
@@ -988,6 +1414,60 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.ocr-toggle {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  cursor: pointer;
+}
+.ocr-toggle input {
+  margin-top: 4px;
+  accent-color: var(--pdf-accent);
+}
+.ocr-options {
+  padding: 14px;
+  border: 1px solid var(--pdf-border);
+  border-radius: 12px;
+  background: var(--pdf-soft);
+}
+.ocr-confidence {
+  padding: 14px;
+  margin-bottom: 18px;
+  border: 1px solid var(--pdf-border);
+  border-radius: 10px;
+  font-size: 13px;
+}
+.ocr-confidence .field-hint {
+  margin-bottom: 10px;
+}
+.ocr-score-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+  gap: 8px 18px;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.ocr-score-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+.resolution-label {
+  margin-top: 14px;
+}
+.conversion-warning {
+  padding: 14px;
+  margin-bottom: 18px;
+  border: 1px solid #dcb771;
+  border-radius: 10px;
+  color: var(--pdf-ink);
+  background: var(--pdf-soft);
+  font-size: 13px;
+  line-height: 1.7;
+}
 .pdf-tool {
   --pdf-ink: #182230;
   --pdf-muted: #657386;

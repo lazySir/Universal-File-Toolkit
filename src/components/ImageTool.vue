@@ -5,19 +5,16 @@ import {
   formatFileSize,
   replaceFileExtension,
   validateImageFile,
+  identifyImageType,
 } from "../lib/files";
-
-type ImageFormat = "image/png" | "image/jpeg" | "image/webp";
-interface ImageOptions {
-  format: ImageFormat;
-  quality: number;
-  width: number;
-  height: number;
-  keepRatio: boolean;
-  rotation: number;
-  cropPercent: number;
-  watermark: string;
-}
+import {
+  decodeImage,
+  drawImage,
+  imageGeometry,
+  type ImageFormat,
+  type ImageOptions,
+} from "../lib/image";
+import { runImageWorker } from "../lib/image-worker-client";
 
 const props = withDefaults(defineProps<{ tool: string; locale?: string }>(), {
   locale: "en",
@@ -105,8 +102,12 @@ const rotation = ref(0);
 const cropPercent = ref(0);
 const keepRatio = ref(true);
 const watermark = ref("");
-const activeWorker = ref<Worker | null>(null);
-let cancelActiveWorker: (() => void) | null = null;
+const imageMime = ref("");
+let naturalWidth = 0;
+let naturalHeight = 0;
+let activeController: AbortController | null = null;
+let selectionController: AbortController | null = null;
+let mounted = true;
 const imageFormats: { value: ImageFormat; label: string }[] = [
   { value: "image/jpeg", label: "JPEG" },
   { value: "image/png", label: "PNG" },
@@ -147,32 +148,44 @@ function clearObjectUrl(url: string): void {
 }
 
 async function selectFile(candidate?: File): Promise<void> {
+  if (!candidate) return;
+  cancel(false);
+  selectionController?.abort();
+  const controller = new AbortController();
+  selectionController = controller;
   error.value = "";
   status.value = "";
   outputBlob.value = null;
   clearObjectUrl(resultUrl.value);
   resultUrl.value = "";
-  if (!candidate) return;
-  const validation = await validateImageFile(candidate);
-  if (!validation.valid) {
-    error.value = validation.message ?? text.value.error;
-    return;
-  }
-  let decoded: ImageBitmap | undefined;
+  let decoded: Awaited<ReturnType<typeof decodeImage>> | undefined;
   try {
-    decoded = await createImageBitmap(candidate);
+    const validation = await validateImageFile(candidate);
+    if (!validation.valid)
+      throw new Error(validation.message ?? text.value.error);
+    if (controller.signal.aborted) return;
+    decoded = await decodeImage(candidate, controller.signal);
     if (decoded.width * decoded.height > 40_000_000)
       throw new Error("Image dimensions exceed the 40 megapixel safety limit.");
-    width.value = decoded.width;
-    height.value = decoded.height;
+    if (!mounted || controller.signal.aborted) return;
+    naturalWidth = decoded.width;
+    naturalHeight = decoded.height;
+    width.value = Math.min(8192, decoded.width);
+    height.value = Math.round((width.value * decoded.height) / decoded.width);
+    imageMime.value = (await identifyImageType(candidate)) ?? "";
+    if (!mounted || controller.signal.aborted) return;
     file.value = candidate;
     clearObjectUrl(previewUrl.value);
     previewUrl.value = URL.createObjectURL(candidate);
   } catch (caught) {
-    error.value =
-      caught instanceof Error ? caught.message : "Could not decode this image.";
+    if (mounted && !controller.signal.aborted)
+      error.value =
+        caught instanceof Error
+          ? caught.message
+          : "Could not decode this image.";
   } finally {
     decoded?.close();
+    if (selectionController === controller) selectionController = null;
   }
 }
 
@@ -188,233 +201,167 @@ function onDrop(event: DragEvent): void {
 }
 
 function setWidth(value: number): void {
-  width.value = Math.max(1, Math.min(8192, Math.round(value || 1)));
-  if (keepRatio.value && file.value) {
-    const image = new Image();
-    image.onload = () => {
-      height.value = Math.max(
-        1,
-        Math.round((width.value * image.naturalHeight) / image.naturalWidth),
-      );
-      URL.revokeObjectURL(image.src);
-    };
-    image.src = previewUrl.value;
-  }
+  width.value = Number.isFinite(value)
+    ? Math.max(1, Math.min(8192, Math.round(value || 1)))
+    : 1;
+  if (keepRatio.value && naturalWidth)
+    height.value = Math.max(
+      1,
+      Math.round((width.value * naturalHeight) / naturalWidth),
+    );
 }
 
 function options(): ImageOptions {
   return {
     format: outputType.value,
     quality: quality.value / 100,
-    width: width.value,
-    height: height.value,
-    keepRatio: keepRatio.value,
-    rotation: rotation.value,
+    width: isResizeTool.value ? width.value : 0,
+    height: isResizeTool.value ? height.value : 0,
+    keepRatio: isResizeTool.value ? keepRatio.value : true,
+    rotation: isRotateTool.value ? rotation.value : 0,
     cropPercent: isCropTool.value ? cropPercent.value : 0,
     watermark: isWatermarkTool.value ? watermark.value : "",
   };
 }
 
-async function processImage(): Promise<Blob> {
-  if (!file.value) throw new Error("Choose an image first.");
-  const settings = options();
+async function processImage(
+  source: File,
+  settings: ImageOptions,
+  signal: AbortSignal,
+): Promise<Blob> {
   if (typeof OffscreenCanvas !== "undefined" && typeof Worker !== "undefined") {
     try {
-      const result = await processInWorker(file.value, settings);
-      return result;
+      return await runImageWorker(source, settings, signal);
     } catch (caught) {
-      if (caught instanceof Error && caught.message === "cancelled")
-        throw caught;
+      if (signal.aborted) throw caught;
       if (
-        caught instanceof Error &&
+        !(caught instanceof Error) ||
         ![
           "worker-unavailable",
           "Background processing failed.",
-          "OffscreenCanvas is not supported.",
+          "Background canvas is unavailable.",
         ].includes(caught.message)
       )
         throw caught;
-      status.value = text.value.workerFallback;
     }
-  } else {
-    status.value = text.value.workerFallback;
   }
-  return processOnMainThread(file.value, settings);
-}
-
-function processInWorker(source: File, settings: ImageOptions): Promise<Blob> {
-  return new Promise((resolve, reject) => {
-    let worker: Worker;
-    try {
-      worker = new Worker(
-        new URL("../workers/image.worker.ts", import.meta.url),
-        { type: "module" },
-      );
-    } catch {
-      reject(new Error("worker-unavailable"));
-      return;
-    }
-    activeWorker.value = worker;
-    const timeout = window.setTimeout(() => {
-      worker.terminate();
-      activeWorker.value = null;
-      reject(new Error("Image processing timed out. Try a smaller image."));
-    }, 120_000);
-    const finish = () => {
-      window.clearTimeout(timeout);
-      worker.terminate();
-      if (activeWorker.value === worker) activeWorker.value = null;
-      cancelActiveWorker = null;
-    };
-    cancelActiveWorker = () => {
-      finish();
-      reject(new Error("cancelled"));
-    };
-    worker.onmessage = (
-      event: MessageEvent<{
-        buffer?: ArrayBuffer;
-        type?: string;
-        error?: string;
-      }>,
-    ) => {
-      finish();
-      if (event.data.error) reject(new Error(event.data.error));
-      else if (event.data.buffer && event.data.type)
-        resolve(new Blob([event.data.buffer], { type: event.data.type }));
-      else reject(new Error("Image worker returned an invalid result."));
-    };
-    worker.onerror = () => {
-      finish();
-      reject(new Error("Background processing failed."));
-    };
-    worker.postMessage({ file: source, options: settings });
-  });
+  if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+  status.value = text.value.workerFallback;
+  return processOnMainThread(source, settings, signal);
 }
 
 async function processOnMainThread(
   source: File,
   settings: ImageOptions,
+  signal: AbortSignal,
 ): Promise<Blob> {
-  const bitmap = await createImageBitmap(source);
+  const decoded = await decodeImage(source, signal);
+  let canvas: HTMLCanvasElement | undefined;
   try {
-    if (bitmap.width * bitmap.height > 12_000_000)
+    if (decoded.width * decoded.height > 12_000_000)
       throw new Error(
         "Background image processing is unavailable for images above 12 megapixels. Try a smaller image or a supported browser.",
       );
-    const crop = Math.max(0, Math.min(40, settings.cropPercent)) / 100;
-    const cropX = Math.floor(bitmap.width * crop);
-    const cropY = Math.floor(bitmap.height * crop);
-    const cropWidth = Math.max(1, bitmap.width - cropX * 2);
-    const cropHeight = Math.max(1, bitmap.height - cropY * 2);
-    const turned = settings.rotation % 180 !== 0;
-    const naturalWidth = turned ? cropHeight : cropWidth;
-    const naturalHeight = turned ? cropWidth : cropHeight;
-    const outputWidth = Math.max(
-      1,
-      Math.min(8192, Math.round(settings.width || naturalWidth)),
-    );
-    const outputHeight = settings.keepRatio
-      ? Math.max(1, Math.round((outputWidth * naturalHeight) / naturalWidth))
-      : Math.max(
-          1,
-          Math.min(8192, Math.round(settings.height || naturalHeight)),
-        );
-    if (outputWidth * outputHeight > 40_000_000)
+    const geometry = imageGeometry(decoded.width, decoded.height, settings);
+    if (geometry.width * geometry.height > 12_000_000)
       throw new Error(
-        "Output dimensions exceed the 40 megapixel safety limit.",
+        "Without background canvas support, output is limited to 12 megapixels. Try a smaller size.",
       );
-    const canvas = document.createElement("canvas");
-    canvas.width = outputWidth;
-    canvas.height = outputHeight;
+    if (signal.aborted) throw new DOMException("Cancelled", "AbortError");
+    canvas = document.createElement("canvas");
+    canvas.width = geometry.width;
+    canvas.height = geometry.height;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("Could not create an image canvas.");
-    if (settings.format === "image/jpeg") {
-      context.fillStyle = "#fff";
-      context.fillRect(0, 0, outputWidth, outputHeight);
-    }
-    context.save();
-    context.translate(outputWidth / 2, outputHeight / 2);
-    context.rotate((settings.rotation * Math.PI) / 180);
-    const drawWidth = turned ? outputHeight : outputWidth;
-    const drawHeight = turned ? outputWidth : outputHeight;
-    context.drawImage(
-      bitmap,
-      cropX,
-      cropY,
-      cropWidth,
-      cropHeight,
-      -drawWidth / 2,
-      -drawHeight / 2,
-      drawWidth,
-      drawHeight,
-    );
-    context.restore();
-    if (settings.watermark.trim()) {
-      const size = Math.max(18, Math.min(80, Math.round(outputWidth / 24)));
-      context.font = "600 " + size + "px sans-serif";
-      context.textAlign = "right";
-      context.textBaseline = "bottom";
-      context.lineWidth = Math.max(2, size / 12);
-      context.strokeStyle = "rgba(0, 0, 0, 0.55)";
-      context.fillStyle = "rgba(255, 255, 255, 0.88)";
-      context.strokeText(
-        settings.watermark,
-        outputWidth - size,
-        outputHeight - size,
+    drawImage(context, decoded.source, geometry, settings);
+    const target = canvas;
+    return await new Promise<Blob>((resolve, reject) => {
+      let settled = false;
+      const finish = (failure?: Error, blob?: Blob) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", abort);
+        if (failure) reject(failure);
+        else if (blob) resolve(blob);
+      };
+      const abort = () => finish(new DOMException("Cancelled", "AbortError"));
+      const timeout = setTimeout(
+        () =>
+          finish(new Error("Image encoding timed out. Try a smaller image.")),
+        30_000,
       );
-      context.fillText(
-        settings.watermark,
-        outputWidth - size,
-        outputHeight - size,
-      );
-    }
-    const blob = await new Promise<Blob>((resolve, reject) =>
-      canvas.toBlob(
-        (value) =>
-          value
-            ? resolve(value)
-            : reject(new Error("The browser could not encode this image.")),
-        settings.format,
-        settings.quality,
-      ),
-    );
-    if (blob.type !== settings.format) throw new Error(text.value.unsupported);
-    return blob;
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) {
+        abort();
+        return;
+      }
+      try {
+        target.toBlob(
+          (blob) => {
+            if (!blob)
+              finish(new Error("The browser could not encode this image."));
+            else if (blob.type !== settings.format)
+              finish(new Error(text.value.unsupported));
+            else finish(undefined, blob);
+          },
+          settings.format,
+          settings.quality,
+        );
+      } catch (caught) {
+        finish(caught instanceof Error ? caught : new Error(text.value.error));
+      }
+    });
   } finally {
-    bitmap.close();
+    decoded.close();
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
   }
 }
 
 async function run(): Promise<void> {
   if (!file.value || processing.value) return;
+  const source = file.value;
+  const controller = new AbortController();
+  activeController = controller;
   error.value = "";
   status.value = "";
+  outputBlob.value = null;
+  clearObjectUrl(resultUrl.value);
+  resultUrl.value = "";
   processing.value = true;
   try {
-    const blob = await processImage();
+    const blob = await processImage(source, options(), controller.signal);
+    if (
+      !mounted ||
+      controller.signal.aborted ||
+      activeController !== controller
+    )
+      return;
     outputBlob.value = blob;
     outputSize.value = blob.size;
-    clearObjectUrl(resultUrl.value);
     resultUrl.value = URL.createObjectURL(blob);
     status.value = text.value.done;
   } catch (caught) {
-    if (caught instanceof Error && caught.message === "cancelled")
-      status.value = text.value.canceled;
+    if (!mounted || activeController !== controller) return;
+    if (controller.signal.aborted) status.value = text.value.canceled;
     else
       error.value = caught instanceof Error ? caught.message : text.value.error;
   } finally {
-    processing.value = false;
-    activeWorker.value = null;
+    if (activeController === controller) {
+      activeController = null;
+      processing.value = false;
+    }
   }
 }
 
-function cancel(): void {
-  cancelActiveWorker?.();
-  activeWorker.value?.terminate();
-  cancelActiveWorker = null;
-  activeWorker.value = null;
+function cancel(showMessage = true): void {
+  activeController?.abort();
+  activeController = null;
   processing.value = false;
-  status.value = text.value.canceled;
+  if (showMessage) status.value = text.value.canceled;
 }
 
 function save(): void {
@@ -430,7 +377,9 @@ function save(): void {
 }
 
 function removeImage(): void {
-  cancel();
+  cancel(false);
+  selectionController?.abort();
+  selectionController = null;
   file.value = null;
   outputBlob.value = null;
   error.value = "";
@@ -442,7 +391,9 @@ function removeImage(): void {
 }
 
 onBeforeUnmount(() => {
-  activeWorker.value?.terminate();
+  mounted = false;
+  cancel(false);
+  selectionController?.abort();
   clearObjectUrl(previewUrl.value);
   clearObjectUrl(resultUrl.value);
 });
@@ -495,7 +446,7 @@ onBeforeUnmount(() => {
           </div>
         </figure>
       </div>
-      <p v-if="file.type === 'image/gif'" class="image-muted">
+      <p v-if="imageMime === 'image/gif'" class="image-muted">
         {{ text.gifNote }}
       </p>
 
@@ -596,7 +547,7 @@ onBeforeUnmount(() => {
           v-if="processing"
           class="image-secondary"
           type="button"
-          @click="cancel"
+          @click="cancel()"
         >
           {{ text.cancel }}
         </button>

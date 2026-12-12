@@ -91,19 +91,22 @@ function run(): void {
 }
 
 function saveOutput(): void {
-  if (!output.value) return;
+  if (!hasRun.value) return;
   const blob = new Blob([output.value], { type: "text/plain;charset=utf-8" });
   const base = isZh.value ? "处理结果" : "text-result";
   downloadBlob(blob, sanitizeFileName(base + ".txt"));
 }
 
-function copyOutput(): void {
-  if (output.value)
-    void navigator.clipboard?.writeText(output.value).catch(() => {
-      error.value = isZh.value
-        ? "无法访问剪贴板。"
-        : "Clipboard access is unavailable.";
-    });
+async function copyOutput(): Promise<void> {
+  if (!hasRun.value) return;
+  try {
+    if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+    await navigator.clipboard.writeText(output.value);
+  } catch {
+    error.value = isZh.value
+      ? "无法访问剪贴板，请手动选择并复制输出。"
+      : "Clipboard access is unavailable. Select and copy the output manually.";
+  }
 }
 </script>
 
@@ -112,6 +115,13 @@ function copyOutput(): void {
     <div class="text-privacy">
       <span aria-hidden="true">●</span> {{ localLabel }}
     </div>
+    <p class="text-limits">
+      {{
+        isZh
+          ? "每段输入最多 100 万个字符；文本比较最多 5,000 行。"
+          : "Up to 1 million characters per input; text comparison supports up to 5,000 lines."
+      }}
+    </p>
     <div v-if="isBase64 || isUrl" class="text-toolbar">
       <div
         class="text-segment"
@@ -250,6 +260,11 @@ function copyOutput(): void {
   color: #248760;
   font-size: 9px;
   vertical-align: 2px;
+}
+.text-limits {
+  margin: 0;
+  color: #71817b;
+  font-size: 12px;
 }
 .text-toolbar {
   display: flex;

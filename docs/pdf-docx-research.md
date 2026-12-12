@@ -1,0 +1,50 @@
+# PDF → DOCX 开源研究与实施依据
+
+研究日期：2026-12-12。目标是提升本地浏览器转换的可编辑性、内容完整性和结构质量。以下结论基于官方仓库的固定提交及实际源码；不以星标数量作为质量判断。当前没有将研究项目的源码复制进生产代码。
+
+## 本轮决策
+
+保留现有定位文本框和整页图像输出，新增“便于编辑”的输出路径：阅读顺序 → 文档块 → Word 段落 / 基础原生表格。页面提取、排版推断、DOCX 序列化分离。第一阶段只接受重复行、稳定对齐及数字列等充分证据的基础表格；歧义内容保留为段落，不把所有多栏文字变成表格。扫描页仍使用现有 OCR 或图像回退。
+
+## 候选与取舍
+
+| 项目与固定提交                                                                                                | 许可证及维护证据                                                                                                                                                                                                                                                                 | 已读源码 / 可借鉴点                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      | 当前适配判断                                                                                                               |
+| ------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| [Artifex pdf2docx](https://github.com/ArtifexSoftware/pdf2docx/tree/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4) | [MIT](https://github.com/ArtifexSoftware/pdf2docx/blob/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4/LICENSE)；[README](https://github.com/ArtifexSoftware/pdf2docx/blob/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4/README.md) 明确 Artifex 不再主动维护。所核对提交日期为 2026-05-01。 | [Layout.py](https://github.com/ArtifexSoftware/pdf2docx/blob/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4/pdf2docx/layout/Layout.py) 将结构分析分为表格、段落和单元格子布局；[Blocks.py](https://github.com/ArtifexSoftware/pdf2docx/blob/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4/pdf2docx/layout/Blocks.py) 根据行距与剩余空白合并/拆分文本块；[TextBlock.py](https://github.com/ArtifexSoftware/pdf2docx/blob/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4/pdf2docx/text/TextBlock.py) 计算对齐、缩进与行距。 | 适合借鉴分层设计和几何证据；Python / PyMuPDF 依赖不能直接放入当前浏览器。仓库许可不等于所有运行依赖许可。                  |
+| [pdfplumber](https://github.com/jsvine/pdfplumber/tree/af4c1b149d736e876197c345a6b0378d17b3d189)              | [MIT](https://github.com/jsvine/pdfplumber/blob/af4c1b149d736e876197c345a6b0378d17b3d189/LICENSE.txt)；所核对提交日期为 2026-11-20。                                                                                                                                             | [table.py](https://github.com/jsvine/pdfplumber/blob/af4c1b149d736e876197c345a6b0378d17b3d189/pdfplumber/table.py) 将边线归并、端点容差、交点、矩形单元格、连通表格分成独立步骤，也有由文字对齐产生虚拟边线的路径。                                                                                                                                                                                                                                                                                      | 适合后续有框线表格检测和可视化调试；当前应先提供可靠的 PDF 路径边线输入，再实现闭合网格，不能直接用邻近文字代替边线证据。  |
+| [docx](https://github.com/dolanmiu/docx/tree/9b02c6f0a994163eee602ff79a8458a9530f4100)                        | [MIT](https://github.com/dolanmiu/docx/blob/9b02c6f0a994163eee602ff79a8458a9530f4100/LICENSE)；所核对提交日期为 2026-12-05；[README](https://github.com/dolanmiu/docx/blob/9b02c6f0a994163eee602ff79a8458a9530f4100/README.md) 提供浏览器使用入口。                              | [table.ts](https://github.com/dolanmiu/docx/blob/9b02c6f0a994163eee602ff79a8458a9530f4100/src/file/table/table.ts) 处理明确列宽、表宽和单元格宽度；[table-cell.ts](https://github.com/dolanmiu/docx/blob/9b02c6f0a994163eee602ff79a8458a9530f4100/src/file/table/table-cell/table-cell.ts) 保证每格以段落结束。                                                                                                                                                                                          | TypeScript 与当前环境匹配，但当前已有轻量 OpenXML 输出，无需为基础段落表格立即替换打包器。借鉴兼容性约束并针对 Word 验证。 |
+| [PDF.js](https://github.com/mozilla/pdf.js/tree/d7e0eed1287350acd99860c6c01277102750757a)                     | [Apache-2.0](https://github.com/mozilla/pdf.js/blob/d7e0eed1287350acd99860c6c01277102750757a/LICENSE)；读取时仓库仍有 2026-12-11 的文字方向修复。这里只记录研究提交，不自动升级当前锁定依赖。                                                                                    | [evaluator.js](https://github.com/mozilla/pdf.js/blob/d7e0eed1287350acd99860c6c01277102750757a/src/core/evaluator.js) 和[文字方向修复](https://github.com/mozilla/pdf.js/commit/bd6eb51fe7c0f6b7547276c95b8f842985ec0b26) 提醒提取的片段方向、字体度量与渲染信息需要独立保留。                                                                                                                                                                                                                           | 继续作为已有解析/渲染底座；它不负责恢复 Word 段落或表格语义。不能仅升级解析器就宣称解决 DOCX 结构问题。                    |
+
+额外考察了 [displaynone/pdf2docx](https://github.com/displaynone/pdf2docx/tree/459929ea84ec5f879700c2a036eeda06900c8a68)：其 [Node 脚本](https://github.com/displaynone/pdf2docx/blob/459929ea84ec5f879700c2a036eeda06900c8a68/pdf2docx.mjs) 采用 PDF.js + docx，并用行距、缩进与字体变化恢复段落。核对提交为 2026-02-10 的首个提交，未发现根目录 LICENSE，不能据此认定允许复制。其按句号决定跨行拼接、自动删除连字符等策略也不宜直接用于中英文混合材料。本项目只将它作为方案对比，不采用代码。
+
+## 立即落地的两项
+
+1. **真实段落输出。** 使用现有阅读顺序，按栏内横向范围、相邻行距、缩进及字体变化推断段落；保留原始 run 的中文、字号、粗斜体与颜色。不要仅凭句号或句尾连字符删除源字符。低置信度时单独输出行，优先保证内容不丢失。
+2. **基础原生表格。** 在尚未收集可靠边线时，只接受多行重复的格间空隙、稳定左/右对齐和紧凑数字列等组合证据。明确列宽、表宽、单元格宽度，表格检测失败时退回段落；与多栏正文用反例测试区分。
+
+下一阶段才处理有边框网格、合并单元格、跨页表头和图文绕排。pdf2docx 的 [TablesConstructor.py](https://github.com/ArtifexSoftware/pdf2docx/blob/3e1c2319d6a3fbf2ae4d46c3ab734b7fc87bd9b4/pdf2docx/table/TablesConstructor.py) 区分显式边框表格与无边框表格，可作为后续模块边界依据。
+
+## OpenXML 官方依据及兼容性要求
+
+- [WordprocessingML 文档结构](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document)：普通可编辑文字采用文档正文中的段落、run 与文本元素。
+- [段落处理](https://learn.microsoft.com/en-us/office/open-xml/word/working-with-paragraphs)：`w:p` 承载段落，段落属性与 run 属性分开。
+- [表格处理](https://learn.microsoft.com/en-us/office/open-xml/word/working-with-wordprocessingml-tables)：`w:tbl` 配置 `tblPr`、`tblGrid`，再组织 `tr` / `tc`。
+- [TableGrid](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.tablegrid?view=openxml-3.0.1)：网格列作为表格结构的一部分。结合 docx 的实际兼容代码，显式提供 `tblW`、`gridCol` 与各格 `tcW`；固定布局也须经真实应用检查。每个单元格至少包含段落并以 `w:p` 结束。
+
+这些文档用于核对格式结构，不能替代 Word / LibreOffice 的实际打开和编辑检查。
+
+## 2026-12-12：裁剪与图层可见性续轮
+
+本轮核对的是当前实际安装的 PDF.js 6.5.438，构建标识 `0a4153349`，没有升级依赖。[固定版本 canvas.js](https://github.com/mozilla/pdf.js/blob/0a4153349/src/display/canvas.js) 的 `clip` / `eoClip` 先设置待消费的裁剪路径；`consumePath` 实际应用普通或 even-odd clip；`paintFormXObjectBegin` 保存图形状态并以 Form BBox 裁剪，结束时恢复；`beginGroup` / `endGroup` 也拥有图形状态及独立合成面。`beginMarkedContentProps` 只有在 `OC` 标签时查询可选内容配置，且其嵌套与图形状态分开；`beginAnnotation` 重设图形状态，应用批注矩形及变换后绘制外观。这些约束不会自动变成可编辑 Word 文字的属性。
+
+以当前解析器运行生成的反例，路径裁剪、默认 OFF OCG 和 Form BBox 外的完整文字均仍出现在 `getTextContent()` 中；批注外观覆盖正文时，抽取同样保留原字符串。因此采用独立的可见性风险检查，遇受约束文字或批注外观时保留整页渲染并给出页码，不尝试从提取字符串猜测最终可见部分。恢复后的普通正文和非 `OC` 标签继续允许编辑。可选内容一律保守处理，包括默认可见图层；暂不实现 OCG/OCMD 策略求值。
+
+完整回归还发现 Chromium 普通中文 PDF 自带覆盖全纸面的 `W*`，一律拒绝 clip 会失去正常编辑能力。本轮核对固定源码的 `DrawOPS` 和 `constructPath` 打包结构，仅放行 `M/L/L/L/Z` 构成的唯一闭合矩形，并要求当前 viewport × CTM 将它映为覆盖整张页面的轴对齐矩形。只读取 `minMax` 会误放行多子路径孔洞、曲线或斜边，因此它不作为安全证据。待应用路径与活动裁剪分开，变换在路径消费时固定，安全矩形不能撤销既有危险裁剪。仅借鉴渲染边界和状态语义，没有复制 PDF.js 源码。许可证继续沿用既有 Apache-2.0 记录。
+
+现有后绘制填充图形/图片检测仍不覆盖任意粗描边，这是后续明确保留的失败类型。路径、描边与图层的几何细化应分别验收，不能将本轮保守回退描述为完整的可见内容恢复。
+
+## 持续迭代的完成标准
+
+每轮选择一个可复现失败样例，先保存原文件、期望内容和结构，再研究对应开源实现。记录仓库、提交、文件、许可和实际采用的思路；直接复用代码时单独记录出处并保留所需声明。
+
+验收分开评估：文本内容保留、阅读顺序、段落/表格可编辑性、页面数量及尺寸、视觉差异、时间/内存与取消行为。至少保留多栏、右对齐数字表、中文混排、图片及扫描页反例；不能用 DOCX ZIP/XML 合法性替代结构或视觉质量。研究与实现文档需明确哪些结果已验证、哪些仍是目标。

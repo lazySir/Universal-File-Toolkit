@@ -101,8 +101,11 @@ const featuredTools = computed(() => availableTools.value.slice(0, 6));
         </form>
         <div class="popular-line">
           <span>{{ isEnglish ? "Popular:" : "热门：" }}</span><RouterLink
-            to="/tools/image-compress"
-            >{{ isEnglish ? "Compress image" : "图片压缩" }}</RouterLink
+            to="/tools/pdf-to-word"
+            >{{ isEnglish ? "PDF to Word" : "PDF 转 Word" }}</RouterLink
+          ><RouterLink to="/tools/image-compress">{{
+            isEnglish ? "Compress image" : "图片压缩"
+          }}</RouterLink
           ><RouterLink to="/tools/json-format">JSON</RouterLink
           ><RouterLink to="/tools/base64">Base64</RouterLink>
         </div>

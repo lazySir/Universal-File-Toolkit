@@ -1,0 +1,607 @@
+import { strToU8, zipSync } from "fflate";
+import { getTextLines, type TextLine } from "./text-layout";
+import { getEditableBlocks } from "./document-layout";
+
+export interface PositionedText {
+  text: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  fontSize: number;
+  /** Displayed horizontal baseline when provided by the PDF text layer. */
+  baseline?: number;
+  fontFamily?: string;
+  bold?: boolean;
+  italic?: boolean;
+  direction?: "ltr" | "rtl";
+  angle?: number;
+  color?: string;
+}
+
+export interface ConversionPage {
+  number: number;
+  width: number;
+  height: number;
+  items: PositionedText[];
+  image?: {
+    bytes: Uint8Array;
+    width: number;
+    height: number;
+    type: "png" | "jpeg";
+  };
+}
+
+export type WordMode = "editable" | "appearance" | "reflow";
+
+const MAX_BYTES = 200 * 1024 * 1024;
+const MAX_WORD_FRAGMENTS = 50_000;
+const MAX_WORD_CHARACTERS = 5_000_000;
+const XML_HEADER = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>';
+const REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships";
+const OFFICE_REL =
+  "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+
+function cleanText(text: string): string {
+  return text.replace(
+    /[^\u0009\u000a\u000d\u0020-\ud7ff\ue000-\ufffd\u{10000}-\u{10ffff}]/gu,
+    "",
+  );
+}
+
+function escapeXml(value: string): string {
+  return cleanText(value)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function validatePages(pages: ConversionPage[], maximum: number, word = true) {
+  if (pages.length < 1 || pages.length > maximum)
+    throw new Error("Choose between 1 and " + maximum + " PDF pages.");
+  for (const page of pages) {
+    if (
+      ![page.width, page.height].every(
+        (value) =>
+          Number.isFinite(value) && value > 0 && (!word || value <= 1584),
+      )
+    ) {
+      throw new Error(
+        word
+          ? "A PDF page has unsupported dimensions. Word supports pages up to 22 inches on each side."
+          : "A PDF page has invalid dimensions.",
+      );
+    }
+    if (!Number.isInteger(page.number) || page.number < 1)
+      throw new Error("A PDF page has an invalid page number.");
+    if (!Array.isArray(page.items) || page.items.length > 100_000)
+      throw new Error("A PDF page contains too many text fragments.");
+  }
+}
+
+/** Bound both the XML text and packaging buffers before allocating text boxes. */
+function preflightWordSize(pages: ConversionPage[], mode: WordMode): void {
+  const fragments =
+    mode !== "appearance"
+      ? pages.reduce((count, page) => count + page.items.length, 0)
+      : 0;
+  if (fragments > MAX_WORD_FRAGMENTS) {
+    throw new Error(
+      "This Word conversion supports no more than 50,000 text fragments. Convert fewer pages at a time.",
+    );
+  }
+  // Reserve room for package XML, page sections, image relationships, and ZIP headers.
+  let estimatedBytes = 1024 * 1024 + pages.length * 4096;
+  let characters = 0;
+  const checkBudget = () => {
+    if (estimatedBytes > MAX_BYTES) {
+      throw new Error(
+        "The Word conversion would exceed the 200 MB memory limit. Convert fewer pages at a time.",
+      );
+    }
+  };
+  for (const page of pages) {
+    estimatedBytes += page.image?.bytes.byteLength ?? 0;
+    checkBudget();
+    if (mode === "appearance") continue;
+    for (const item of page.items) {
+      characters += item.text.length;
+      if (characters > MAX_WORD_CHARACTERS) {
+        throw new Error(
+          "The extracted text exceeds the Word conversion limit of 5,000,000 characters. Convert fewer pages at a time.",
+        );
+      }
+      // Every text character may expand to a six-byte XML entity; font names occur
+      // three times. The fixed allowance covers the text box and run properties.
+      estimatedBytes +=
+        1536 + item.text.length * 6 + (item.fontFamily?.length ?? 0) * 18;
+      checkBudget();
+    }
+  }
+}
+
+function separator(before: PositionedText, after: PositionedText): string {
+  if (/\s$/.test(before.text) || /^\s/.test(after.text)) return "";
+  const gap =
+    before.direction === "rtl" && after.direction === "rtl"
+      ? before.x - (after.x + after.width)
+      : after.x - (before.x + before.width);
+  if (gap <= Math.max(1, Math.min(before.fontSize, after.fontSize) * 0.15))
+    return "";
+  if (
+    /^[,.;:!?，。；：！？、）】》)\]}]/u.test(after.text) ||
+    /[(（【《\[{]$/u.test(before.text)
+  )
+    return "";
+  if (
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(
+      before.text,
+    ) &&
+    /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(
+      after.text,
+    ) &&
+    gap < Math.min(before.fontSize, after.fontSize) * 0.75
+  )
+    return "";
+  return " ";
+}
+
+function lineItems(line: TextLine): PositionedText[] {
+  return line.items.filter((item) => item.direction === "rtl").length >
+    line.items.length / 2
+    ? [...line.items].reverse()
+    : line.items;
+}
+
+function lineText(line: TextLine): string {
+  const items = lineItems(line);
+  return items
+    .map(
+      (item, index) =>
+        (index ? separator(items[index - 1], item) : "") + item.text,
+    )
+    .join("")
+    .trim();
+}
+
+export function pagesToText(pages: ConversionPage[]): string {
+  validatePages(pages, 100, false);
+  return pages
+    .map((page) => getTextLines(page).map(lineText).join("\n"))
+    .join("\n\f\n");
+}
+
+function textRun(item: PositionedText, prefix = ""): string {
+  const size = Math.round(Math.min(400, Math.max(1, item.fontSize)) * 2);
+  const font = item.fontFamily
+    ? '<w:rFonts w:ascii="' +
+      escapeXml(item.fontFamily) +
+      '" w:hAnsi="' +
+      escapeXml(item.fontFamily) +
+      '" w:eastAsia="' +
+      escapeXml(item.fontFamily) +
+      '"/>'
+    : "";
+  const color =
+    item.color && /^[\da-f]{6}$/i.test(item.color)
+      ? '<w:color w:val="' + item.color + '"/>'
+      : "";
+  return (
+    "<w:r><w:rPr>" +
+    font +
+    (item.bold ? "<w:b/>" : "") +
+    (item.italic ? "<w:i/>" : "") +
+    color +
+    (item.direction === "rtl" ? "<w:rtl/>" : "") +
+    '<w:sz w:val="' +
+    size +
+    '"/><w:szCs w:val="' +
+    size +
+    '"/></w:rPr><w:t xml:space="preserve">' +
+    escapeXml(prefix + item.text) +
+    "</w:t></w:r>"
+  );
+}
+
+function point(value: number): string {
+  return String(Math.round(value * 1000) / 1000);
+}
+
+function anchoredStyle(
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+): string {
+  return (
+    "position:absolute;margin-left:" +
+    point(x) +
+    "pt;margin-top:" +
+    point(y) +
+    "pt;width:" +
+    point(width) +
+    "pt;height:" +
+    point(height) +
+    "pt;mso-position-horizontal-relative:page;mso-position-vertical-relative:page;mso-wrap-style:none;"
+  );
+}
+
+function editableParagraphs(page: ConversionPage, pageIndex: number): string[] {
+  const shapes: string[] = [];
+  if (page.image) {
+    validateImage(page.image);
+    shapes.push(
+      '<w:r><w:pict><v:rect id="background-' +
+        (pageIndex + 1) +
+        '" style="' +
+        anchoredStyle(0, 0, page.width, page.height) +
+        'z-index:-251658240;" stroked="f"><v:imagedata r:id="image' +
+        (pageIndex + 1) +
+        '" o:title="PDF page graphics"/><w10:wrap type="none"/></v:rect></w:pict></w:r>',
+    );
+  }
+  let fragment = 0;
+  for (const line of getTextLines(page)) {
+    for (const item of lineItems(line)) {
+      fragment += 1;
+      const angleValue = Number.isFinite(item.angle) ? (item.angle ?? 0) : 0;
+      const angle = angleValue ? ";rotation:" + point(angleValue) : "";
+      const rtl = item.direction === "rtl" ? "<w:bidi/>" : "";
+      const quarterTurn = Math.abs(Math.abs(angleValue % 180) - 90) < 0.01;
+      const width = quarterTurn
+        ? Math.max(item.height, 1)
+        : Math.max(item.width, 1);
+      const height = quarterTurn
+        ? Math.max(item.width, 1)
+        : Math.max(item.height, item.fontSize) * 1.25;
+      const x = quarterTurn ? item.x + (item.width - width) / 2 : item.x;
+      const y = quarterTurn ? item.y + (item.height - height) / 2 : item.y;
+      const style =
+        anchoredStyle(x, y, width, height) +
+        "z-index:" +
+        fragment +
+        angle +
+        ";";
+      shapes.push(
+        '<w:r><w:pict><v:rect id="text-' +
+          (pageIndex + 1) +
+          "-" +
+          fragment +
+          '" style="' +
+          style +
+          '" stroked="f" filled="f"><v:textbox inset="0,0,0,0" style="mso-fit-shape-to-text:t"><w:txbxContent><w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="' +
+          Math.round(item.fontSize * 20) +
+          '" w:lineRule="exact"/>' +
+          rtl +
+          "</w:pPr>" +
+          textRun(item) +
+          '</w:p></w:txbxContent></v:textbox><w10:wrap type="none"/></v:rect></w:pict></w:r>',
+      );
+    }
+  }
+  return [
+    '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr>' +
+      shapes.join("") +
+      "</w:p>",
+  ];
+}
+
+/** Soft PDF wraps become text runs within a real Word paragraph. */
+function wrapSeparator(before: PositionedText, after: PositionedText): string {
+  if (/\s$/.test(before.text) || /^\s/.test(after.text)) return "";
+  if (
+    /[-‐‑]$/u.test(before.text) ||
+    /^[,.;:!?，。；：！？、）】》)\]}]/u.test(after.text) ||
+    /[(（【《\[{]$/u.test(before.text)
+  )
+    return "";
+  if (
+    /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]$/u.test(
+      before.text,
+    ) &&
+    /^[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(after.text)
+  )
+    return "";
+  return " ";
+}
+
+function flowParagraph(lines: TextLine[], after = 100): string {
+  let previous: PositionedText | undefined;
+  let runs = "";
+  let rtl = 0;
+  let count = 0;
+  let fontSize = 1;
+  for (const line of lines) {
+    const items = lineItems(line);
+    for (let index = 0; index < items.length; index++) {
+      const item = items[index];
+      const prefix = previous
+        ? index
+          ? separator(previous, item)
+          : wrapSeparator(previous, item)
+        : "";
+      runs += textRun(item, prefix);
+      fontSize = Math.max(fontSize, item.fontSize);
+      count++;
+      if (item.direction === "rtl") rtl++;
+      previous = item;
+    }
+  }
+  return (
+    '<w:p><w:pPr><w:spacing w:before="0" w:after="' +
+    after +
+    '" w:line="' +
+    Math.round(Math.min(400, fontSize) * 24) +
+    '" w:lineRule="atLeast"/>' +
+    (rtl > count / 2 ? "<w:bidi/>" : "") +
+    "</w:pPr>" +
+    runs +
+    "</w:p>"
+  );
+}
+
+function flowMargin(page: ConversionPage): number {
+  return Math.min(36, page.width * 0.08, page.height * 0.08);
+}
+
+function flowParagraphs(page: ConversionPage, pageIndex: number): string[] {
+  const blocks = getEditableBlocks(page);
+  if (!blocks.length)
+    return page.image ? [imageParagraph(page, pageIndex)] : ["<w:p/>"];
+  const paragraphs: string[] = [];
+  for (const block of blocks) {
+    if (block.type === "paragraph") {
+      paragraphs.push(flowParagraph(block.lines));
+      continue;
+    }
+    const columns = block.rows[0].length;
+    const starts = Array(columns).fill(Infinity) as number[];
+    const ends = Array(columns).fill(-Infinity) as number[];
+    for (const row of block.rows)
+      row.forEach((cell, index) => {
+        for (const item of cell.items) {
+          starts[index] = Math.min(starts[index], item.x);
+          ends[index] = Math.max(ends[index], item.x + item.width);
+        }
+      });
+    const sourceWidth = Math.max(1, ends[columns - 1] - starts[0]);
+    const available = Math.round((page.width - flowMargin(page) * 2) * 20);
+    const widths = starts.map((start, index) =>
+      Math.max(
+        1,
+        Math.round(
+          (((index + 1 < columns ? starts[index + 1] : ends[index]) - start) /
+            sourceWidth) *
+            available,
+        ),
+      ),
+    );
+    const tableWidth = widths.reduce((sum, value) => sum + value, 0);
+    const rows = block.rows
+      .map(
+        (row) =>
+          "<w:tr>" +
+          row
+            .map(
+              (cell, index) =>
+                '<w:tc><w:tcPr><w:tcW w:w="' +
+                widths[index] +
+                '" w:type="dxa"/></w:tcPr>' +
+                flowParagraph([cell], 0) +
+                "</w:tc>",
+            )
+            .join("") +
+          "</w:tr>",
+      )
+      .join("");
+    paragraphs.push(
+      '<w:tbl><w:tblPr><w:tblW w:w="' +
+        tableWidth +
+        '" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>' +
+        widths.map((width) => '<w:gridCol w:w="' + width + '"/>').join("") +
+        "</w:tblGrid>" +
+        rows +
+        "</w:tbl>",
+    );
+  }
+  // Section properties must stay in a body paragraph, never in a table cell.
+  if (blocks[blocks.length - 1].type === "table")
+    paragraphs.push(
+      '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>',
+    );
+  return paragraphs;
+}
+
+function section(
+  page: ConversionPage,
+  nextPage: boolean,
+  mode: WordMode,
+): string {
+  const width = Math.round(page.width * 20);
+  const height = Math.round(page.height * 20);
+  const margin =
+    mode === "reflow" && page.items.length
+      ? Math.round(flowMargin(page) * 20)
+      : 0;
+  return (
+    "<w:sectPr>" +
+    (nextPage ? '<w:type w:val="nextPage"/>' : "") +
+    '<w:pgSz w:w="' +
+    width +
+    '" w:h="' +
+    height +
+    '"' +
+    (width > height ? ' w:orient="landscape"' : "") +
+    '/><w:pgMar w:top="' +
+    margin +
+    '" w:right="' +
+    margin +
+    '" w:bottom="' +
+    margin +
+    '" w:left="' +
+    margin +
+    '" w:header="0" w:footer="0" w:gutter="0"/></w:sectPr>'
+  );
+}
+
+function validateImage(
+  image: ConversionPage["image"],
+): asserts image is NonNullable<ConversionPage["image"]> {
+  if (
+    !image ||
+    !image.bytes.length ||
+    ![image.width, image.height].every(
+      (value) => Number.isFinite(value) && value > 0,
+    ) ||
+    !["png", "jpeg"].includes(image.type)
+  )
+    throw new Error(
+      "Each PDF page needs a rendered PNG or JPEG image for appearance mode.",
+    );
+}
+
+function imageParagraph(page: ConversionPage, index: number): string {
+  const image = page.image;
+  validateImage(image);
+  // PDF rasters represent the displayed page, including its rotation. Anchor to
+  // page coordinates so the paragraph/section marks never shrink the artwork.
+  const cx = Math.round(page.width * 12700);
+  const cy = Math.round(page.height * 12700);
+  const id = index + 1;
+  return (
+    '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr><w:r><w:drawing><wp:anchor distT="0" distB="0" distL="0" distR="0" simplePos="0" relativeHeight="0" behindDoc="1" locked="1" layoutInCell="1" allowOverlap="1"><wp:simplePos x="0" y="0"/><wp:positionH relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionH><wp:positionV relativeFrom="page"><wp:posOffset>0</wp:posOffset></wp:positionV><wp:extent cx="' +
+    cx +
+    '" cy="' +
+    cy +
+    '"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:wrapNone/><wp:docPr id="' +
+    id +
+    '" name="PDF page ' +
+    page.number +
+    '"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="' +
+    id +
+    '" name="Page ' +
+    page.number +
+    '"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="image' +
+    id +
+    '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' +
+    cx +
+    '" cy="' +
+    cy +
+    '"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:anchor></w:drawing></w:r></w:p>'
+  );
+}
+
+/** Produce a genuine DOCX package; appearance mode contains page images, not OCR. */
+export function createWordDocument(
+  pages: ConversionPage[],
+  mode: WordMode,
+): Uint8Array {
+  if (mode !== "editable" && mode !== "appearance" && mode !== "reflow")
+    throw new Error("Choose editable, reflow or appearance Word export.");
+  validatePages(pages, mode === "appearance" ? 50 : 100);
+  preflightWordSize(pages, mode);
+  if (mode !== "appearance" && !pages.some((page) => getTextLines(page).length))
+    throw new Error(
+      "No editable text was found. Scanned PDFs need OCR; use appearance mode to preserve their pages.",
+    );
+  const files: Record<string, Uint8Array> = {};
+  const body: string[] = [];
+  const relationships = [
+    '<Relationship Id="styles" Type="' +
+      OFFICE_REL +
+      '/styles" Target="styles.xml"/>',
+  ];
+  const imageTypes = new Set<string>();
+  let totalBytes = 0;
+  pages.forEach((page, index) => {
+    const paragraphs =
+      mode === "editable"
+        ? editableParagraphs(page, index)
+        : mode === "reflow"
+          ? flowParagraphs(page, index)
+          : [imageParagraph(page, index)];
+    if (page.image && (mode !== "reflow" || !getTextLines(page).length)) {
+      const name = "media/page-" + (index + 1) + "." + page.image.type;
+      files["word/" + name] = page.image.bytes;
+      totalBytes += page.image.bytes.byteLength;
+      if (totalBytes > MAX_BYTES)
+        throw new Error("The Word result exceeds 200 MB. Convert fewer pages.");
+      imageTypes.add(page.image.type);
+      relationships.push(
+        '<Relationship Id="image' +
+          (index + 1) +
+          '" Type="' +
+          OFFICE_REL +
+          '/image" Target="' +
+          name +
+          '"/>',
+      );
+    }
+    if (index < pages.length - 1) {
+      // Section properties belong to the last paragraph, so no extra blank paragraph is needed.
+      const last = paragraphs.length - 1;
+      const value = paragraphs[last];
+      const properties = section(page, true, mode);
+      paragraphs[last] =
+        value === "<w:p/>"
+          ? "<w:p><w:pPr>" + properties + "</w:pPr></w:p>"
+          : value.includes("</w:pPr>")
+            ? value.replace("</w:pPr>", properties + "</w:pPr>")
+            : value.replace("<w:p>", "<w:p><w:pPr>" + properties + "</w:pPr>");
+    }
+    body.push(...paragraphs);
+  });
+  body.push(section(pages[pages.length - 1], false, mode));
+  const document =
+    XML_HEADER +
+    '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="' +
+    OFFICE_REL +
+    '" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:w10="urn:schemas-microsoft-com:office:word"><w:body>' +
+    body.join("") +
+    "</w:body></w:document>";
+  files["word/document.xml"] = strToU8(document);
+  files["word/styles.xml"] = strToU8(
+    XML_HEADER +
+      '<w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:docDefaults><w:rPrDefault><w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri" w:eastAsia="SimSun"/><w:sz w:val="22"/></w:rPr></w:rPrDefault><w:pPrDefault><w:pPr><w:spacing w:before="0" w:after="0"/></w:pPr></w:pPrDefault></w:docDefaults></w:styles>',
+  );
+  files["_rels/.rels"] = strToU8(
+    XML_HEADER +
+      '<Relationships xmlns="' +
+      REL_NS +
+      '"><Relationship Id="document" Type="' +
+      OFFICE_REL +
+      '/officeDocument" Target="word/document.xml"/></Relationships>',
+  );
+  files["word/_rels/document.xml.rels"] = strToU8(
+    XML_HEADER +
+      '<Relationships xmlns="' +
+      REL_NS +
+      '">' +
+      relationships.join("") +
+      "</Relationships>",
+  );
+  files["[Content_Types].xml"] = strToU8(
+    XML_HEADER +
+      '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>' +
+      [...imageTypes]
+        .map(
+          (type) =>
+            '<Default Extension="' +
+            type +
+            '" ContentType="image/' +
+            type +
+            '"/>',
+        )
+        .join("") +
+      '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/><Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/></Types>',
+  );
+  totalBytes = Object.values(files).reduce(
+    (sum, bytes) => sum + bytes.byteLength,
+    0,
+  );
+  if (totalBytes > MAX_BYTES)
+    throw new Error("The Word result exceeds 200 MB. Convert fewer pages.");
+  return zipSync(files, { level: mode === "appearance" ? 0 : 6 });
+}

@@ -23,6 +23,42 @@ const pdfComponent = async () =>
 
 export const tools: ToolDefinition[] = [
   {
+    id: "pdf-to-word",
+    category: "pdf",
+    icon: "FileText",
+    title: { zh: "PDF 转 Word（DOCX）", en: "PDF to Word (DOCX)" },
+    description: {
+      zh: "保留页面排版，支持扫描 PDF 的图形保留与文字识别。",
+      en: "Keep page layout, with OCR options for scanned graphics and editable text.",
+    },
+    component: pdfComponent,
+    formats: ["PDF", "DOCX"],
+  },
+  {
+    id: "pdf-ocr",
+    category: "pdf",
+    icon: "Languages",
+    title: { zh: "PDF 文字识别（OCR）", en: "PDF text recognition (OCR)" },
+    description: {
+      zh: "在本地识别扫描 PDF 中的中英文，导出为 TXT。",
+      en: "Recognize scanned Chinese and English PDF text locally and export TXT.",
+    },
+    component: pdfComponent,
+    formats: ["PDF", "OCR", "TXT"],
+  },
+  {
+    id: "pdf-to-text",
+    category: "pdf",
+    icon: "FileText",
+    title: { zh: "PDF 转文本", en: "PDF to text" },
+    description: {
+      zh: "提取指定页面的文字，下载为 TXT 文件。",
+      en: "Extract text from selected PDF pages to a TXT file.",
+    },
+    component: pdfComponent,
+    formats: ["PDF", "TXT"],
+  },
+  {
     id: "pdf-merge",
     category: "pdf",
     icon: "FileText",

@@ -1,7 +1,10 @@
 import type { PDFDocument } from "pdf-lib";
 import type { PdfOperation, PdfWorkerOutput } from "./pdf-types";
+import { validatePdfPageCount } from "./pdf-runtime";
 
 export function parsePageGroups(value: string, pageCount: number): number[][] {
+  validatePdfPageCount(pageCount, "document");
+  if (value.length > 10_000) throw new Error("The page selection is too long.");
   const parts = value
     .split(",")
     .map((part) => part.trim())
@@ -10,6 +13,9 @@ export function parsePageGroups(value: string, pageCount: number): number[][] {
     throw new Error(
       "Enter one or more page numbers or ranges, such as 1-3, 5.",
     );
+  if (parts.length > 1000)
+    throw new Error("Select no more than 1000 page ranges.");
+  let totalPages = 0;
   return parts.map((part) => {
     const match = /^(\d+)(?:\s*-\s*(\d+))?$/.exec(part);
     if (!match) throw new Error("Invalid page range: " + part);
@@ -18,6 +24,9 @@ export function parsePageGroups(value: string, pageCount: number): number[][] {
     if (start < 1 || end < start || end > pageCount) {
       throw new Error("Pages must be between 1 and " + pageCount + ".");
     }
+    totalPages += end - start + 1;
+    if (totalPages > 1000)
+      throw new Error("Select no more than 1000 pages in one task.");
     return Array.from(
       { length: end - start + 1 },
       (_, index) => start + index - 1,
@@ -53,8 +62,13 @@ export async function processPdf(
 ): Promise<PdfWorkerOutput[]> {
   const { PDFDocument, degrees } = await import("pdf-lib");
   const outputs: PdfWorkerOutput[] = [];
-  const load = async (file: File) =>
-    PDFDocument.load(await file.arrayBuffer(), { ignoreEncryption: false });
+  const load = async (file: File) => {
+    const document = await PDFDocument.load(await file.arrayBuffer(), {
+      ignoreEncryption: false,
+    });
+    validatePdfPageCount(document.getPageCount(), "document");
+    return document;
+  };
 
   if (operation === "merge") {
     if (files.length < 2)
@@ -62,6 +76,10 @@ export async function processPdf(
     const merged = await PDFDocument.create();
     for (let index = 0; index < files.length; index += 1) {
       const source = await load(files[index]);
+      validatePdfPageCount(
+        merged.getPageCount() + source.getPageCount(),
+        "document",
+      );
       const pages = await merged.copyPages(source, source.getPageIndices());
       pages.forEach((page) => merged.addPage(page));
       onProgress(

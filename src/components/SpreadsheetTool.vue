@@ -1,6 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref } from "vue";
+import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { downloadBlob, formatFileSize } from "../lib/files";
+import { startSpreadsheetTask } from "../lib/spreadsheet-task";
+import { decodeCsvInput, type CsvInputEncoding } from "../lib/csv-encoding";
 
 const props = withDefaults(defineProps<{ tool: string; locale?: string }>(), {
   locale: "zh",
@@ -10,8 +12,10 @@ const file = ref<File | null>(null);
 const busy = ref(false);
 const error = ref("");
 const result = ref("");
+const csvEncoding = ref<CsvInputEncoding>("utf-8");
 let worker: Worker | undefined;
 let requestId = 0;
+let cancelTask: (() => void) | undefined;
 
 const copy: Record<string, { zh: string; en: string }> = {
   "excel-csv": { zh: "Excel 转 CSV", en: "Excel to CSV" },
@@ -45,15 +49,36 @@ const acceptText = computed(() =>
       : "XLSX, XLS, CSV",
 );
 const canRun = computed(() => !!file.value && !busy.value);
+const hasCsvInput = computed(
+  () => props.tool === "csv-excel" || /\.csv$/i.test(file.value?.name ?? ""),
+);
 
-onBeforeUnmount(() => {
+function cancel() {
+  requestId += 1;
+  cancelTask?.();
+  cancelTask = undefined;
   worker?.terminate();
   worker = undefined;
-});
+  busy.value = false;
+}
+
+watch(
+  () => props.tool,
+  () => {
+    cancel();
+    file.value = null;
+    error.value = "";
+    result.value = "";
+    csvEncoding.value = "utf-8";
+  },
+);
+onBeforeUnmount(cancel);
 
 function chooseFile(event: Event) {
   const input = event.target as HTMLInputElement;
+  cancel();
   file.value = input.files?.[0] ?? null;
+  input.value = "";
   error.value = "";
   result.value = "";
 }
@@ -61,6 +86,7 @@ function chooseFile(event: Event) {
 function onDrop(event: DragEvent) {
   const dropped = event.dataTransfer?.files?.[0];
   if (!dropped) return;
+  cancel();
   file.value = dropped;
   error.value = "";
   result.value = "";
@@ -69,6 +95,9 @@ function onDrop(event: DragEvent) {
 async function run() {
   if (!file.value || busy.value) return;
   const input = file.value;
+  const id = ++requestId;
+  const selectedAction = action.value;
+  const selectedEncoding = csvEncoding.value;
   const extension = input.name.split(".").pop()?.toLowerCase() ?? "";
   const allowed =
     action.value === "csv-excel"
@@ -97,7 +126,13 @@ async function run() {
   result.value = "";
   try {
     let data: ArrayBuffer | string;
-    if (["csv", "json"].includes(extension)) data = await input.text();
+    if (extension === "csv")
+      data = decodeCsvInput(
+        await input.arrayBuffer(),
+        selectedEncoding,
+        props.locale,
+      );
+    else if (extension === "json") data = await input.text();
     else {
       const bytes = new Uint8Array(await input.slice(0, 4).arrayBuffer());
       const isZip = bytes[0] === 0x50 && bytes[1] === 0x4b;
@@ -114,35 +149,20 @@ async function run() {
         );
       data = await input.arrayBuffer();
     }
-    if (worker) worker.terminate();
+    if (id !== requestId) return;
     worker = new Worker(
       new URL("../workers/spreadsheet.worker.ts", import.meta.url),
       { type: "module" },
     );
-    const id = ++requestId;
-    const response = await new Promise<{
-      ok: boolean;
-      error?: string;
-      files?: { name: string; data: ArrayBuffer; type: string }[];
-    }>((resolve, reject) => {
-      const active = worker;
-      if (!active) return reject(new Error("Worker unavailable"));
-      active.onmessage = (event: MessageEvent) => {
-        if (event.data?.id === id) resolve(event.data);
-      };
-      active.onerror = () =>
-        reject(
-          new Error(
-            en.value
-              ? "The spreadsheet worker stopped unexpectedly."
-              : "表格处理线程意外停止。",
-          ),
-        );
-      active.postMessage(
-        { id, action: action.value, name: input.name, data },
-        data instanceof ArrayBuffer ? [data] : [],
-      );
+    const task = startSpreadsheetTask(worker, {
+      id,
+      action: selectedAction,
+      name: input.name,
+      data,
     });
+    cancelTask = task.cancel;
+    const response = await task.promise;
+    if (id !== requestId) return;
     if (!response.ok || !response.files?.length)
       throw new Error(
         response.error ??
@@ -154,6 +174,11 @@ async function run() {
       ? `Done. Downloaded ${response.files.length} file${response.files.length === 1 ? "" : "s"}.`
       : `处理完成，已下载 ${response.files.length} 个文件。`;
   } catch (cause) {
+    if (
+      id !== requestId ||
+      (cause instanceof DOMException && cause.name === "AbortError")
+    )
+      return;
     error.value =
       cause instanceof Error
         ? cause.message
@@ -161,7 +186,12 @@ async function run() {
           ? "Processing failed. Try another file."
           : "处理失败，请尝试其他文件。";
   } finally {
-    busy.value = false;
+    if (id === requestId) {
+      worker?.terminate();
+      worker = undefined;
+      cancelTask = undefined;
+      busy.value = false;
+    }
   }
 }
 </script>
@@ -196,6 +226,18 @@ async function run() {
             : "最大文件大小：50 MB"
       }}</small>
     </label>
+    <label v-if="hasCsvInput" class="spreadsheet-encoding">
+      <span>{{ en ? "CSV input encoding" : "CSV 输入编码" }}</span>
+      <select v-model="csvEncoding" :disabled="busy">
+        <option value="utf-8">UTF-8</option>
+        <option value="gb18030">GB18030 / GBK</option>
+      </select>
+      <small>{{
+        en
+          ? "For CSV files saved with a Chinese legacy encoding, choose GB18030 / GBK."
+          : "中文旧版 Excel 导出的 CSV 可选择 GB18030 / GBK。"
+      }}</small>
+    </label>
     <div class="spreadsheet-actions">
       <button
         class="spreadsheet-run"
@@ -213,6 +255,14 @@ async function run() {
               : "处理并下载"
         }}
       </button>
+      <button
+        v-if="busy"
+        type="button"
+        class="spreadsheet-cancel"
+        @click="cancel"
+      >
+        {{ en ? "Cancel" : "取消处理" }}
+      </button>
       <span class="spreadsheet-local"
         ><span aria-hidden="true">●</span>
         {{ en ? "Private · local processing" : "隐私保护 · 本地处理" }}</span
@@ -223,8 +273,8 @@ async function run() {
     <p class="spreadsheet-note">
       {{
         en
-          ? "CSV export prefixes formula-like values with an apostrophe to reduce spreadsheet formula injection risk. Values are read as displayed text when converting to CSV or JSON."
-          : "导出 CSV 时会为类似公式的单元格添加单引号，以降低公式注入风险。转换为 CSV 或 JSON 时读取单元格显示值。"
+          ? "CSV input is preserved as text, including leading zeros and date-like values. CSV exports include a UTF-8 BOM for Excel. CSV/JSON export uses the first worksheet and displayed values; duplicate JSON headers receive numeric suffixes. CSV formula-like text is protected. Limits: 100 sheets, 100,000 rows, 1,000,000 cells, 128 MB expanded workbook. Tasks time out after two minutes."
+          : "CSV 输入按文本保留前导零和日期样式内容；导出的 CSV 使用带 BOM 的 UTF-8，便于 Excel 识别中文。CSV/JSON 导出使用首个工作表的显示值，重复 JSON 列名自动编号；CSV 公式样式文本会被保护。限制：100 个工作表、10 万行、100 万单元格及 128 MB 解压体积。任务两分钟后超时，可随时取消。"
       }}
     </p>
   </section>
@@ -313,6 +363,23 @@ async function run() {
   gap: 1rem;
   flex-wrap: wrap;
 }
+.spreadsheet-encoding {
+  display: grid;
+  gap: 0.5rem;
+}
+.spreadsheet-encoding select {
+  width: min(100%, 20rem);
+  border: 1px solid var(--line, #e5e7eb);
+  border-radius: 0.7rem;
+  padding: 0.7rem;
+  background: var(--surface, #fff);
+  color: inherit;
+  font: inherit;
+}
+.spreadsheet-encoding small {
+  color: var(--muted, #667085);
+  line-height: 1.5;
+}
 .spreadsheet-run {
   border: 0;
   border-radius: 0.8rem;
@@ -326,6 +393,13 @@ async function run() {
 .spreadsheet-run:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+.spreadsheet-cancel {
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  padding: 0.85rem 1.2rem;
+  background: var(--surface);
+  cursor: pointer;
 }
 .spreadsheet-local {
   color: #39735c;

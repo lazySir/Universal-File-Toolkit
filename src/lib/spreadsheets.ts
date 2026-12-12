@@ -33,8 +33,23 @@ export function normalizeJsonRecords(
 export function safeArchivePart(value: string): string {
   return (
     value
-      .replace(/[\\/:*?"<>|]/g, "_")
+      .replace(/[\\/:*?"<>|\u0000-\u001f]/g, "_")
       .replace(/[. ]+$/g, "")
       .slice(0, 80) || "sheet"
   );
+}
+
+export function uniqueColumnNames(values: readonly unknown[]): string[] {
+  const used = new Set<string>();
+  return values.map((value, index) => {
+    const base =
+      value === null || value === undefined || String(value) === ""
+        ? `Column ${index + 1}`
+        : String(value);
+    let name = base;
+    let suffix = 2;
+    while (used.has(name)) name = `${base}_${suffix++}`;
+    used.add(name);
+    return name;
+  });
 }

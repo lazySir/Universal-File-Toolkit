@@ -1,0 +1,129 @@
+# PDF conversion implementation
+
+PDF to DOCX offers positioned text for page appearance and a separate reflow mode for continuous editing. It runs locally and generates a genuine OpenXML ZIP package.
+
+## Approach and references
+
+The page-based separation of text geometry, fonts, images, drawing and output generation was informed by the mature [Artifex pdf2docx project](https://github.com/ArtifexSoftware/pdf2docx), particularly its [converter pipeline](https://github.com/ArtifexSoftware/pdf2docx/blob/master/pdf2docx/converter.py) and [raw-page layout analysis](https://github.com/ArtifexSoftware/pdf2docx/blob/master/pdf2docx/page/RawPage.py). Its Python/PyMuPDF implementation is not bundled or copied into this app. The browser implementation uses the existing PDF.js parser, Canvas renderer and fflate dependency.
+
+Positioned text boxes preserve distinct source columns and table-cell positions without rebuilding semantic paragraphs. This mode trades document reflow for appearance fidelity; its table cells remain text boxes. The separate reflow mode produces body paragraphs and conservative basic native tables. Neither mode produces editable vector graphics.
+
+The new document-block stage and explicit Word table widths were informed by the fixed-version pdf2docx and docx sources recorded in the [GitHub research notes](./pdf-docx-research.md). The TypeScript implementation was written independently; no source from those projects was copied. [Iteration goals](./pdf-docx-roadmap.md) record the separate research, layout, serialization and quality responsibilities.
+
+## Data flow
+
+1. PDF.js loads a local file with locally bundled CMaps, standard fonts and decoders. The current task owns loading, rendering, cancellation and cleanup.
+2. The requested page ranges are validated and deduplicated in the requested order. Every page keeps its displayed dimensions, including rotation.
+3. Text matrices are transformed into displayed page coordinates. Font information is read after the operator list loads. Fill colors are matched to Unicode glyph runs conservatively; ambiguous matches do not invent a color.
+4. Editable mode renders the page graphics with text-painting operations filtered out. Absolute text boxes overlay the background with recovered text styling. Hidden/stroked/clipped text, vertical writing, arbitrary angles, shear, unequal horizontal/vertical text scaling and colors that cannot be recovered reliably trigger a full-page image fallback, with explicit page-number warnings. Non-opaque fill (`ca` other than 1), non-normal blend modes (`BM` other than the PDF.js `source-over` value), and active soft masks (`SMask`) also trigger this fallback. Scans in a mixed document remain images; a wholly scanned document needs appearance mode or OCR mode.
+5. DOCX output includes content types, package/document relationships, styles, page sections and media. Text is XML-escaped and unsupported XML characters are removed. The exporter checks source dimensions, total fragments, text length and an estimated markup/image budget before allocating the document.
+
+Appearance mode embeds losslessly encoded PNG page images in DOCX, preserving the rendered page without JPEG compression artifacts. Images use a floating `wp:anchor` at page coordinates `(0, 0)` and the full displayed page size; they are not reduced to reserve an inline paragraph's height. Its text is not editable or searchable; rendering resolution is still bounded by the pixel and memory limits. TXT extraction uses form-feed separators to retain page boundaries. PNG/JPEG export shares the bounded raster path.
+
+TXT and editable DOCX share geometric line and reading-order recovery. Horizontal PDF text keeps its displayed baseline, allowing mixed font sizes on the same baseline to stay on one line. OCR and other fragments without a baseline use top-coordinate proximity. Column inference uses repeated horizontal separation, including lines whose baselines do not align, and supports up to three columns. Spanning content separates reading bands; repeated short aligned cells are conservatively kept in row order. Majority right-to-left content controls column direction. Word output changes text-box order in the package while keeping the original coordinates, dimensions and styling.
+
+These rules do not infer semantic paragraphs or native tables. Sparse text, sidebars, mixed writing directions, changing column widths and irregular tables remain ambiguous. Short aligned prose can resemble table cells, and a short footer that does not cross the inferred gutter can resemble the last line of a column. Review reading order for complex pages.
+
+## Continuous editing and basic tables
+
+Reflow mode uses recovered reading order to build document blocks before OpenXML serialization. Nearby lines with compatible font size, emphasis and left alignment become a single body paragraph. Larger gaps, indentation and heading changes keep separate paragraphs. Styled fragments remain individual runs within that paragraph. Soft source wraps become spaces for English or join directly between Chinese/Japanese characters; source characters and hyphens are retained. This is conservative geometric inference, not semantic paragraph detection.
+
+Basic tables require at least three nearby rows with two to six cells, stable left or right edges and a column with repeated numeric content. Adjacent font fragments stay within the same cell. Plain aligned prose and two-row numeric samples remain paragraphs. Output explicitly sets table width, grid widths, cell widths and fixed layout. Each cell contains a paragraph; page section properties are kept outside cells. No original borders, merged cells or cross-page table semantics are inferred.
+
+Reflowed text pages contain no page background, photos or decorative graphics. Their original positions and page counts are not preserved. Page boundaries remain section boundaries, and content may expand onto additional pages. Scanned pages and pages that need a layout fallback remain page images; a wholly scanned reflow conversion also returns images with a warning. The UI explains these differences before conversion and reports affected page numbers afterward. OCR modes keep their existing behavior.
+
+## Paint order and covered text
+
+Removing every text draw from the background and then overlaying it can make text that was covered by a later rectangle or image visible again. Editable and reflow conversion now inspect painting order before separating text. When a later filled path or image intersects earlier text, the page retains its original raster with a layout warning. Backgrounds drawn before text and later nonintersecting graphics stay eligible for editing.
+
+The check follows the installed PDF.js operator contract, tracks save/restore and transforms, and bounds text matching and intersection work. Filled paths use conservative bounding rectangles, so complex paths or holes can cause an image fallback. Stroke-only paths are not treated as filled occluders; a sufficiently thick later stroke can still hide text and needs additional geometric handling. This is not a complete visibility analysis.
+
+### Clipping, optional content and annotation appearances
+
+`getTextContent()` can return full strings that are partly or wholly clipped from the rendered page, or belong to a default-hidden optional-content layer. Word text boxes and reflow paragraphs cannot reproduce these constraints. `pdf-text-visibility.ts` therefore retains the complete rendered page whenever text is drawn under an unproven path clip (`W` / `W*`), a Form bounding box, a transparency group, or optional content (`OC`). It also retains pages with annotation appearance operations, which use separate transforms and can cover existing body text. The result uses the existing `layout-fallback` warning with explicit page numbers, and the extracted strings from that page are excluded from DOCX XML.
+
+Graphics save/restore, Form and group boundaries scope clipping, while marked-content nesting is tracked independently. A clip restored before ordinary body text, or an ordinary tagged span, does not by itself cause fallback. The pending path is applied at PDF.js `constructPath`, using the transform at that point. A single closed rectangular path transformed to an axis-aligned rectangle strictly covering the entire displayed page is safe. This exception preserves normal Chromium-generated Chinese pages that have a page-sized clip. It checks the packed drawing path, not just its bounding box: curves, multiple subpaths, even-odd holes, shear, arbitrary rotation and smaller rectangles remain conservative fallbacks. A safe rectangle never removes an outer unsafe clip. Transformed coordinates must remain finite, and no paper-edge tolerance is used: even a 0.0005-point inset can hide source text that Word would otherwise enlarge and expose.
+
+The policy intentionally preserves whole pages for even visible optional-content text, text that fits within a smaller clip or Form, and harmless annotation appearances. It does not reconstruct an editable subset or resolve individual OCG/OCMD visibility policies. Full-page rasterization still uses the renderer's default layer configuration. TXT extraction continues to export its existing text layer; this Word safeguard does not make TXT a visible-content-only export.
+
+The implementation follows the installed PDF.js 6.5.438 build `0a4153349`; see the fixed-source notes in [the research record](./pdf-docx-research.md). Real browser fixtures cover partial and complete path clipping, even-odd holes, a default-OFF OCG, a clipped Form, annotation coverage and restored graphics state in both Word modes. The fixtures retain the generated source and exported DOCX for inspection.
+
+## Local OCR
+
+Word conversion has two OCR modes for scanned documents. Both render selected pages, recognize Simplified Chinese + English or English with Tesseract.js, then map recognized text boxes into page coordinates. Font size, font choice and text position are approximate. The default non-OCR editable mode remains unchanged.
+
+**OCR with graphics retained (`ocr-layout`)** retains the page graphics and replaces original letters only where they can be safely removed from a uniform background. Text over complex backgrounds, or any line that cannot be safely cleared, remains in the original image. Such text is not editable, and the output can be a mixture of editable text and preserved scan content. A page or the whole result may remain images. The result warns about these preserved portions and avoids placing duplicate recognized text on top of the original letters. It does not promise complete editability or exact background reconstruction.
+
+Background clearing uses conservative pixel checks around each recognized line, including overlap, paper uniformity, foreground color and connected shapes. Accepted text keeps its estimated original ink color. Textured or transparent areas, crossing rules, small solid blocks, closed boxes and detached short rules cause the entire line to remain rasterized. These checks can also preserve ordinary punctuation or text on plain paper. They are heuristics rather than semantic graphic recognition: arbitrary same-color symbols can resemble glyphs, so compare the exported page with the source. An empty OCR result still retains the original page image in this mode and reports the affected page number.
+
+**OCR text only (`ocr`)** exports recognized text without the scanned background, photos or table borders. This produces editable text with approximate layout and no scan image underneath it. The appearance mode remains available for the original rendered page with no editable text reconstruction.
+
+TXT extraction can enable OCR for pages without an existing text layer. Pages with extracted text keep that text, avoiding unnecessary recognition. The dedicated `/tools/pdf-ocr` entry opens TXT conversion with OCR enabled. Route changes clear conversion results and restore the appropriate OCR defaults.
+
+Recognition resources are served from the same origin as the app, including the worker, WASM engine and selected language data. First use needs these resources to load. File bytes, rendered pages and recognized text are not uploaded. Recognition progress and cancellation are connected to the active conversion task; stale work must not replace the current result.
+
+When a page contains one axis-aligned image covering the entire page and no text-drawing operations, OCR rendering uses the source image's pixel density, capped at 216 DPI. This avoids unnecessary interpolation of scan pixels. Other page layouts default to 216 DPI. Pixel and dimension budgets can lower the actual resolution further. Recognized boxes are mapped from the resulting raster's actual pixel dimensions back to PDF points, where 72 points equal one inch.
+
+Whenever OCR is enabled, the selected set may contain at most 10 pages, including pages with an existing text layer. This is a selection limit, rather than a count of pages that eventually require recognition. Other limits remain 50 selected pages for Word/images and 100 for text, with a 1,000-page source-document cap. Page rendering and output allocation remain bounded.
+
+| OCR resource                  | Limit                                                                |
+| ----------------------------- | -------------------------------------------------------------------- |
+| Selected pages per conversion | 10, including pages with a text layer                                |
+| Requested raster density      | At most 216 DPI, or 3 pixels per PDF point                           |
+| Raster allocation per page    | At most 4,096 pixels per dimension and 8,000,000 pixels total        |
+| Recognition result per page   | At most 500,000 UTF-16 code units and 10,000 line entries            |
+| UI task deadline              | 300 seconds with OCR enabled; other PDF tasks default to 120 seconds |
+
+OCR results require proofreading against the source, especially numbers, names, punctuation and reading order. Word exports explain the selected mode's approximate layout, omitted graphics or preserved uneditable scan text; low-confidence and empty results include page numbers. Each recognized page's model confidence is shown. A page is flagged when its overall confidence or any recognized line's confidence is below 70; the score does not represent text accuracy. Resource-loading and recognition failures have distinct messages. Native editable Word tables, handwriting, equations and reliable complex-layout reconstruction are not currently provided by these modes.
+
+### Adapter version and maintenance
+
+The current lockfile resolves Tesseract.js and tesseract.js-core to 7.0.0, with the `eng` and `chi_sim` data packages at 1.0.0. The browser uses a small adapter for the Tesseract.js 7.0.0 worker message protocol, following its `src/createWorker.js` and `src/worker/browser/loadImage.js`. It owns the native Worker from construction so cancellation can terminate it while the engine or language data is still loading.
+
+The adapter currently sends encoded image bytes, uses LSTM-only recognition (`OEM` 1), automatic page segmentation (`PSM` 3), and explicitly requests both text and block output. It validates job identifiers, action names, coordinates, confidence ranges and result sizes before accepting results. These details are tied to the installed worker version. On an OCR dependency update, compare the upstream protocol, constants, image payload and output shape again; rerun recognition, failed-loading, cancellation and resource-lifetime checks before releasing the new bundle.
+
+The language packages declare MIT metadata, while the deployed models have verified Apache-2.0 provenance. The [third-party notices](../THIRD_PARTY_NOTICES.md) record the fixed upstream model revision, file identifiers and checked-in license texts. Those records cover the named components and are not a complete licensing audit of every component compiled into the WebAssembly core.
+
+## Verification
+
+The final clipping/visibility continuation on December 12, 2026 passed all **300 unit tests** across 21 files and all **23 Chromium browser tests**. Type checking, ESLint without errors, repository-wide Prettier checking, the whitespace diff check and the production build also passed. The build still reports the existing large-bundle and mixed static/dynamic `fflate` import warnings. The final browser output is saved locally under `test-results/full-final`; Word compatibility artifacts are recorded separately in [the actual Word validation record](./pdf-docx-word-validation.md).
+
+Before the visibility fix, both new browser cases exposed all six protected strings in DOCX XML. Afterward, each mode's six risk pages had no Word text nodes, retained the same pixels as the source PDF.js rendering, and showed the correct fallback page numbers; ordinary and restored-state pages stayed editable. Full regression initially caught over-conservative treatment of page-sized clips in normal Chinese PDFs. The strict single-rectangle exception fixed both existing Chinese tests while keeping every visibility case protected. Unit checks also cover interleaved state scopes, geometry overflow, and a real PDF with tiny text entirely hidden behind a 0.0005-point inset clip.
+
+Six generated DOCX samples were opened in Microsoft Word, including both eight-page visibility exports. English and Chinese reflow paragraphs survived actual edits, save and reopen; the English document retained its native 3 × 2 table. Both visibility exports remained eight pages and kept all six risk pages as images, with no hidden strings exposed after exporting back to PDF. Twelve embedded risk-page images extracted from those Word PDFs had unchanged RGB pixels compared with their DOCX PNGs. These are fixed-sample results; whole-page raster fallbacks intentionally sacrifice text editing, and thick-stroke occlusion remains a separate known limitation.
+
+The reading-order update on December 12, 2026 passed all 196 unit tests and all 18 Chromium browser tests, with type checking, lint without errors, formatting checks and a successful production build. Unit coverage includes staggered two/three columns, narrow gutters, section boundaries, compact right-aligned numeric tables, mixed-font baselines, text sanitation, RTL column direction and a 100,000-fragment line. The three new browser cases use real generated PDFs to check TXT ordering, same-baseline mixed sizes and editable DOCX text order while asserting the original text-box geometry. These samples do not establish reliable reading order for every document layout.
+
+The December 12, 2026 run after integrating graphics retention passed 175 unit tests and all 15 Chromium browser tests, with type checking, lint without errors and a successful production build. Both graphics-retention browser cases also passed against the built static application served by Vite preview. These checks do not establish compatibility with every Word application.
+
+The earlier unit-test baseline on December 12, 2026 passed all 147 tests before the OCR graphics-retention mode was added. Coverage includes coordinate transforms, rotations, anisotropic text scaling, glyph colors, opacity/blend/soft-mask and hidden-text fallbacks, text reconstruction, page/image relationships, XML escaping, resource lifetime and allocation limits. Browser tests parse real PDFs and download their converted files, including a Chinese PDF with embedded fonts generated by Chromium. Editable backgrounds are checked for retained graphics and removed text pixels. Browser tests also cover diagonal text, translucent text, hidden OCR text, page-number warnings, scanned pages, selected-page JPEG/TXT output and a narrow viewport.
+
+The earlier Chromium baseline on December 12, 2026 passed all 13 checks before the OCR graphics-retention mode was added. OCR cases used the real engine and local language resources: English scan to TXT, scan to positioned editable Word without the scanned background, two Chinese font samples with mixed English/digits, same-origin resource loading, cancellation during pending language initialization, and cleanup after a language-resource failure.
+
+The new graphics-retention cases use two generated 1200 × 900 image-only PDFs with a title, invoice line and bar chart. In both browser checks, the title became editable and its 8,691 original ink pixels were removed from the background; all 96,712 chart ink pixels remained unchanged. The conservative checks retained the invoice line in the clean sample (6,686 ink pixels), and retained the entire invoice region in the gradient sample (110,000 nonwhite pixels), byte for byte, with no editable duplicate and an explicit page-number warning. These cases validate the generated samples, not arbitrary scans or every graphical symbol. Unit coverage additionally checks colored text, unsafe lines, empty recognition, the ten-page limit, resource cleanup and cancellation while cleaned-image encoding is pending.
+
+Exact output still depends on the Word application's font availability and drawing compatibility. The appearance mode is the appropriate choice when pixel-level visual consistency matters more than editing individual text runs.
+
+The full-page appearance change was checked with 15 Word-export unit tests and a four-page Microsoft Word round trip using portrait, landscape, square and custom page sizes. Word opened four pages with four floating images and no extra blank page. Exported image rectangles matched the source page dimensions within 0.001 PDF points; colored edge bands and corner markers were retained, and 144-DPI source-region raster comparisons matched on all four generated samples. Word's exported PDF paper size rounded custom dimensions by up to 0.08 points in this check. These measurements describe that generated sample, rather than an assurance for every PDF or Word-compatible application.
+
+OCR is an initial implementation. The browser fixtures generate clean, large black text on a white page with Chromium, take a screenshot, and put only that image into a PDF. They exercise genuine recognition of an image-only PDF, but they are generated examples rather than a representative collection of scanned documents. Chinese samples use SimSun and Microsoft YaHei, and their short text includes English letters and digits. The tests retain source images and per-sample recognition measurements so model confidence can be compared with actual character errors.
+
+The earlier local run measured these 16-character generated samples:
+
+| Font            | Character errors | Model confidence | Conversion time |
+| --------------- | ---------------- | ---------------- | --------------- |
+| SimSun          | 0 / 16           | 93%              | 1,422 ms        |
+| Microsoft YaHei | 0 / 16           | 89%              | 1,383 ms        |
+
+Using the source image's pixel density removed a known error in this YaHei sample: the earlier upsampled raster recognized `转` as `苇` and reported 72% confidence. The final sample result demonstrates that specific rendering improvement; these short, clear examples do not establish an overall OCR accuracy rate or predict performance on longer documents. Model confidence remains distinct from measured character errors.
+
+An English OCR DOCX was also opened in Microsoft Word: it contained one page and two editable text shapes, and exporting it back to PDF retained both complete text lines. The recovered font size looked slightly smaller than the source, consistent with the approximate-layout description. This verifies one sample in Word; other documents and LibreOffice still need comparison.
+
+Recognition quality still needs evaluation on skewed pages, faint text, low-resolution scans, photos, tables and multiple columns. DOCX package checks verify positioned editable text and the absence of the scanned background. The existing parser and DOCX checks do not establish OCR accuracy across real document types.
+
+## Further conversion work
+
+- Reconstruct native Word tables and improve paragraph, column and reading-order recovery.
+- Add searchable PDF output with a recognized text layer.
+- Support queued batch conversions while keeping per-task page and memory limits.
+- Maintain realistic quality samples and compare recognition accuracy, retained content and rendering across Word applications.
