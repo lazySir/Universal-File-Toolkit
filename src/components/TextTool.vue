@@ -62,9 +62,20 @@ const urlMode = ref<"component" | "uri">("component");
 const trimDuplicates = ref(false);
 const diff = ref<DiffLine[]>([]);
 const hasRun = ref(false);
+const resultStatus = ref("");
+const diffOutput = computed(() =>
+  diff.value
+    .map(
+      (line) =>
+        (line.type === "added" ? "+" : line.type === "removed" ? "-" : " ") +
+        line.text,
+    )
+    .join("\n"),
+);
 
 function run(): void {
   error.value = "";
+  resultStatus.value = "";
   output.value = "";
   diff.value = [];
   hasRun.value = true;
@@ -92,17 +103,36 @@ function run(): void {
 
 function saveOutput(): void {
   if (!hasRun.value) return;
-  const blob = new Blob([output.value], { type: "text/plain;charset=utf-8" });
-  const base = isZh.value ? "处理结果" : "text-result";
+  const content = isDiff.value ? diffOutput.value : output.value;
+  const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+  const base = isDiff.value
+    ? isZh.value
+      ? "文本比较"
+      : "text-diff"
+    : isZh.value
+      ? "处理结果"
+      : "text-result";
   downloadBlob(blob, sanitizeFileName(base + ".txt"));
+  resultStatus.value = isZh.value ? "结果已下载。" : "Result downloaded.";
 }
 
 async function copyOutput(): Promise<void> {
   if (!hasRun.value) return;
   try {
     if (!navigator.clipboard) throw new Error("Clipboard unavailable");
-    await navigator.clipboard.writeText(output.value);
+    await navigator.clipboard.writeText(
+      isDiff.value ? diffOutput.value : output.value,
+    );
+    error.value = "";
+    resultStatus.value = isZh.value
+      ? isDiff.value
+        ? "差异已复制到剪贴板。"
+        : "结果已复制到剪贴板。"
+      : isDiff.value
+        ? "Diff copied to clipboard."
+        : "Result copied to clipboard.";
   } catch {
+    resultStatus.value = "";
     error.value = isZh.value
       ? "无法访问剪贴板，请手动选择并复制输出。"
       : "Clipboard access is unavailable. Select and copy the output manually.";
@@ -204,22 +234,35 @@ async function copyOutput(): Promise<void> {
         {{ runLabel }}
       </button>
       <button
-        v-if="hasRun && !isDiff"
+        v-if="hasRun"
         class="text-secondary"
         type="button"
         @click="copyOutput"
       >
-        {{ isZh ? "复制" : "Copy" }}
+        {{
+          isDiff ? (isZh ? "复制差异" : "Copy diff") : isZh ? "复制" : "Copy"
+        }}
       </button>
       <button
-        v-if="hasRun && !isDiff"
+        v-if="hasRun"
         class="text-secondary"
         type="button"
         @click="saveOutput"
       >
-        {{ isZh ? "下载 TXT" : "Download TXT" }}
+        {{
+          isDiff
+            ? isZh
+              ? "下载差异 TXT"
+              : "Download diff TXT"
+            : isZh
+              ? "下载 TXT"
+              : "Download TXT"
+        }}
       </button>
     </div>
+    <p v-if="resultStatus" class="text-status" role="status" aria-live="polite">
+      {{ resultStatus }}
+    </p>
     <div
       v-if="isDiff && diff.length"
       class="text-diff-result"
@@ -359,6 +402,11 @@ async function copyOutput(): Promise<void> {
   margin: 0;
   color: #aa342e;
   font-size: 14px;
+}
+.text-status {
+  margin: -8px 0 0;
+  color: #17664e;
+  font-size: 13px;
 }
 .text-actions {
   display: flex;

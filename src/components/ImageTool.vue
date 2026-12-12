@@ -6,6 +6,8 @@ import {
   replaceFileExtension,
   validateImageFile,
   identifyImageType,
+  preflightImageDimensions,
+  MAX_IMAGE_PIXELS,
 } from "../lib/files";
 import {
   decodeImage,
@@ -47,6 +49,8 @@ const text = computed(() =>
         canceled: "已取消。",
         workerFallback: "此浏览器不支持后台画布，已在当前页面处理。",
         error: "处理失败",
+        unsafeDimensions:
+          "无法在解码前安全确认图片尺寸，请另存为标准图片后重试。",
         output: "输出",
         downloadText: "下载图片",
         unsupported: "浏览器不支持此格式，请改用 PNG 或 JPEG。",
@@ -78,6 +82,8 @@ const text = computed(() =>
         workerFallback:
           "Background canvas is unavailable; processing on this page.",
         error: "Processing failed",
+        unsafeDimensions:
+          "Image dimensions could not be safely checked before decoding. Save it as a standard image and try again.",
         output: "Output",
         downloadText: "Download image",
         unsupported:
@@ -164,8 +170,11 @@ async function selectFile(candidate?: File): Promise<void> {
     if (!validation.valid)
       throw new Error(validation.message ?? text.value.error);
     if (controller.signal.aborted) return;
+    const dimensions = await preflightImageDimensions(candidate);
+    if (!dimensions) throw new Error(text.value.unsafeDimensions);
+    if (controller.signal.aborted) return;
     decoded = await decodeImage(candidate, controller.signal);
-    if (decoded.width * decoded.height > 40_000_000)
+    if (decoded.width * decoded.height > MAX_IMAGE_PIXELS)
       throw new Error("Image dimensions exceed the 40 megapixel safety limit.");
     if (!mounted || controller.signal.aborted) return;
     naturalWidth = decoded.width;
@@ -530,10 +539,7 @@ onBeforeUnmount(() => {
       <p class="image-privacy">
         <span aria-hidden="true">●</span> {{ text.local }}
       </p>
-      <p v-if="error" class="image-message image-error" role="alert">
-        {{ text.error }}: {{ error }}
-      </p>
-      <p v-else-if="status" class="image-message" role="status">{{ status }}</p>
+      <p v-if="status" class="image-message" role="status">{{ status }}</p>
       <div class="image-actions">
         <button
           class="image-primary"
@@ -561,6 +567,9 @@ onBeforeUnmount(() => {
         </button>
       </div>
     </template>
+    <p v-if="error" class="image-message image-error" role="alert">
+      {{ text.error }}: {{ error }}
+    </p>
   </section>
 </template>
 

@@ -5,9 +5,9 @@ Universal File Toolkit is a static Vue 3 + TypeScript application for processing
 ## Included tools
 
 - **PDF:** PDF to Word (DOCX), local Simplified Chinese/English OCR, UTF-8 text extraction, selected-page PNG/JPEG export, text watermarks, merge, split, extract, delete pages, rotate, reorder, preview, and PNG/JPEG to PDF. DOCX defaults to editable body paragraphs, basic tables and separate pictures, recognizing scans only when needed. Additional modes offer positioned text boxes, text-only reflow, whole-page images, OCR with scanned graphics retained, or OCR text only. PDF mutations run in a dedicated Worker with `pdf-lib`; extraction and rendering use PDF.js.
-- **Images:** format conversion, compression, crop, resize, rotate, and text watermark. Image work is performed with Canvas/OffscreenCanvas and a Worker when available.
+- **Images:** format conversion, compression, crop, resize, rotate, and text watermark. Common image headers are checked against the 40 MP limit before decoding. Image work is performed with Canvas/OffscreenCanvas and a Worker when available.
 - **Spreadsheets:** Excel to CSV/JSON, CSV to Excel, JSON to Excel, and worksheet splitting. CSV input supports UTF-8 and GB18030/GBK; CSV output includes a UTF-8 BOM for Excel and protects formula-like values. SheetJS CE runs in a Worker.
-- **Text:** JSON format/minify, Base64, URL encode/decode, text comparison, and duplicate-line removal.
+- **Text:** JSON format/minify, Base64, URL encode/decode, text comparison with copy/TXT export, and duplicate-line removal.
 
 The interface includes Simplified Chinese and English copy, a responsive layout, light/dark theme preferences, drag-and-drop inputs, file-size/signature checks, cancellation paths for Worker tasks, and local-only privacy messaging.
 
