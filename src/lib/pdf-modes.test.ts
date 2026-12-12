@@ -10,6 +10,7 @@ describe("PDF conversion entry points", () => {
     ["pdf-to-images", "pdf-to-images"],
     ["images-to-pdf", "images-to-pdf"],
     ["pdf-reorder", "reorder"],
+    ["pdf-watermark", "watermark"],
   ])("opens %s in the correct workspace", (route, mode) => {
     expect(initialPdfMode(route)).toBe(mode);
   });

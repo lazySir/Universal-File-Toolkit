@@ -4,7 +4,7 @@ Universal File Toolkit is a static Vue 3 + TypeScript application for processing
 
 ## Included tools
 
-- **PDF:** PDF to Word (DOCX), local Simplified Chinese/English OCR, UTF-8 text extraction, selected-page PNG/JPEG export, merge, split, extract, delete pages, rotate, reorder, preview, and PNG/JPEG to PDF. DOCX defaults to editable body paragraphs, basic tables and separate pictures, recognizing scans only when needed. Additional modes offer positioned text boxes, text-only reflow, whole-page images, OCR with scanned graphics retained, or OCR text only. PDF mutations run in a dedicated Worker with `pdf-lib`; extraction and rendering use PDF.js.
+- **PDF:** PDF to Word (DOCX), local Simplified Chinese/English OCR, UTF-8 text extraction, selected-page PNG/JPEG export, text watermarks, merge, split, extract, delete pages, rotate, reorder, preview, and PNG/JPEG to PDF. DOCX defaults to editable body paragraphs, basic tables and separate pictures, recognizing scans only when needed. Additional modes offer positioned text boxes, text-only reflow, whole-page images, OCR with scanned graphics retained, or OCR text only. PDF mutations run in a dedicated Worker with `pdf-lib`; extraction and rendering use PDF.js.
 - **Images:** format conversion, compression, crop, resize, rotate, and text watermark. Image work is performed with Canvas/OffscreenCanvas and a Worker when available.
 - **Spreadsheets:** Excel to CSV/JSON, CSV to Excel, JSON to Excel, and worksheet splitting. CSV input supports UTF-8 and GB18030/GBK; CSV output includes a UTF-8 BOM for Excel and protects formula-like values. SheetJS CE runs in a Worker.
 - **Text:** JSON format/minify, Base64, URL encode/decode, text comparison, and duplicate-line removal.
@@ -31,6 +31,12 @@ npm run build
 `npm run lint` currently reports template-formatting warnings inherited from the compact Vue templates; it exits without errors. Production build output is static and can be deployed to any static host.
 
 Browser tests use Playwright Chromium and exercise real PDF parsing, raster rendering, DOCX downloads, Chinese embedded fonts, page ranges, scans, and mobile layout. Install the Playwright Chromium browser with `npx playwright install chromium` if it is not already present.
+
+## PDF watermarks
+
+The **Watermark PDF** tool adds a Chinese or English text watermark to every page or a chosen page range. It supports centered and repeated placement, 12–96 pt text, color, 5–100% opacity and angles from −90° to 90°. The page preview updates as settings change; pages outside the selection show the original content. Changing settings clears the previous download result.
+
+Text is rendered once as a transparent PNG using fonts on the device, then placed over the selected pages in a Worker. Original page content is preserved without flattening the PDF, and the watermark image is reused across pages. Rotation and visible CropBox/MediaBox coordinates are accounted for. Long text is fitted to the page; raster dimensions, image allocation and repeated placements are bounded. The tool accepts a single PDF up to 50 MB and 1,000 pages. Nonstandard page units are currently rejected. See [watermark implementation and checks](./docs/pdf-watermark.md).
 
 ## PDF to Word
 

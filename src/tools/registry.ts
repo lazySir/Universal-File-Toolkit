@@ -119,6 +119,18 @@ export const tools: ToolDefinition[] = [
     formats: ["PDF"],
   },
   {
+    id: "pdf-watermark",
+    category: "pdf",
+    icon: "Stamp",
+    title: { zh: "PDF 加水印", en: "Watermark PDF" },
+    description: {
+      zh: "添加中英文文字水印，支持平铺、透明度和指定页面。",
+      en: "Add text watermarks with tiling, opacity and page selection.",
+    },
+    component: pdfComponent,
+    formats: ["PDF"],
+  },
+  {
     id: "pdf-reorder",
     category: "pdf",
     icon: "ArrowDown",

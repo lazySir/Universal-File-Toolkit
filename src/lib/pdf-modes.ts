@@ -12,6 +12,7 @@ export function initialPdfMode(value: string): PdfMode {
     delete: "delete",
     deletepages: "delete",
     rotate: "rotate",
+    watermark: "watermark",
     reorder: "reorder",
     preview: "preview",
     toword: "pdf-to-word",

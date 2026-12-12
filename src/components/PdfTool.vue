@@ -44,6 +44,15 @@ import {
 } from "../lib/pdf-modes";
 import { pdfjsApi, pdfDocumentOptions } from "../lib/pdfjs-loader";
 import { convertPdf } from "../lib/pdf-conversion";
+import PdfWatermarkOptions from "./PdfWatermarkOptions.vue";
+import { decodeImage } from "../lib/image";
+import { parsePageGroups } from "../lib/pdf-processing";
+import {
+  getPdfWatermarkPlacements,
+  validatePdfWatermarkSettings,
+} from "../lib/pdf-watermark";
+import { renderPdfWatermarkStamp } from "../lib/pdf-watermark-render";
+import type { PdfWatermarkSettings, PdfWatermarkStamp } from "../lib/pdf-types";
 import type { PdfWordMode, PdfConversionResult } from "../lib/pdf-conversion";
 import type { OcrLanguage } from "../lib/ocr";
 
@@ -78,6 +87,16 @@ const labels = computed(() =>
         extract: "Extract pages",
         remove: "Delete pages",
         rotate: "Rotate",
+        watermark: "Watermark",
+        watermarkPreview: "Watermark preview",
+        watermarkRangesHint:
+          "Leave blank to watermark every page. Example: 1-3, 5.",
+        watermarkInvalid:
+          "Enter 1–120 characters on one line and check the size, opacity and angle.",
+        watermarkRangeInvalid:
+          "Choose page numbers within this document, such as 1-3, 5.",
+        watermarkNotSelected: "This page is outside your watermark selection.",
+        watermarkUpdating: "Updating watermark preview…",
         reorder: "Reorder",
         preview: "Preview",
         pdfImages: "PDF to images",
@@ -178,6 +197,14 @@ const labels = computed(() =>
         extract: "提取页面",
         remove: "删除页面",
         rotate: "旋转",
+        watermark: "加水印",
+        watermarkPreview: "水印预览",
+        watermarkRangesHint: "留空为所有页面添加水印，例如：1-3, 5。",
+        watermarkInvalid:
+          "请输入 1–120 字的单行水印，并检查字号、透明度和角度。",
+        watermarkRangeInvalid: "请填写文档内的页码或范围，例如：1-3, 5。",
+        watermarkNotSelected: "当前页不在水印页码范围内。",
+        watermarkUpdating: "正在更新水印预览…",
         reorder: "排序",
         preview: "预览",
         pdfImages: "PDF 转图片",
@@ -270,6 +297,7 @@ const modes: { id: Mode; label: string }[] = [
   { id: "extract", label: "extract" },
   { id: "delete", label: "remove" },
   { id: "rotate", label: "rotate" },
+  { id: "watermark", label: "watermark" },
   { id: "reorder", label: "reorder" },
   { id: "preview", label: "preview" },
   { id: "pdf-to-images", label: "pdfImages" },
@@ -285,6 +313,19 @@ const outputs = ref<OutputFile[]>([]);
 const ranges = ref("");
 const order = ref("");
 const angle = ref(90);
+const watermark = ref<PdfWatermarkSettings>({
+  text: isEnglish.value ? "CONFIDENTIAL" : "仅供参考",
+  fontSize: 36,
+  color: "#64748b",
+  opacity: 0.25,
+  angle: 35,
+  placement: "center",
+});
+const watermarkPreviewPending = ref(false);
+let watermarkPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+let watermarkPreviewRevision = 0;
+let watermarkStampKey = "";
+let watermarkStampPromise: Promise<PdfWatermarkStamp> | undefined;
 const wordMode = ref<PdfWordMode>("smart");
 const useOcr = ref(initialPdfOcrEnabled(props.tool));
 const ocrLanguage = ref<OcrLanguage>("chi_sim+eng");
@@ -316,6 +357,35 @@ let inputRevision = 0;
 const inputRef = ref<HTMLInputElement | null>(null);
 
 const isImageMode = computed(() => mode.value === "images-to-pdf");
+const hasPreview = computed(() =>
+  ["preview", "watermark"].includes(mode.value),
+);
+const watermarkError = computed(() => {
+  if (mode.value !== "watermark") return "";
+  try {
+    validatePdfWatermarkSettings(watermark.value);
+  } catch {
+    return labels.value.watermarkInvalid;
+  }
+  if (ranges.value.trim() && pageCount.value) {
+    try {
+      parsePageGroups(ranges.value, pageCount.value);
+    } catch {
+      return labels.value.watermarkRangeInvalid;
+    }
+  }
+  return "";
+});
+const watermarkPageSelected = computed(() => {
+  if (!ranges.value.trim() || !pageCount.value) return true;
+  try {
+    return parsePageGroups(ranges.value, pageCount.value)
+      .flat()
+      .includes(pageNumber.value - 1);
+  } catch {
+    return false;
+  }
+});
 const isConversion = computed(() =>
   ["pdf-to-word", "pdf-to-text", "pdf-to-images"].includes(mode.value),
 );
@@ -443,6 +513,7 @@ const canProcess = computed(
     files.value.length > 0 &&
     !busy.value &&
     !validating.value &&
+    !watermarkError.value &&
     (mode.value !== "merge" || files.value.length > 1),
 );
 const activePdf = computed(
@@ -477,7 +548,7 @@ watch(
   () => {
     pageNumber.value = 1;
     pageCount.value = 0;
-    if (mode.value === "preview" && activePdf.value) void renderPreview();
+    if (hasPreview.value && activePdf.value) schedulePreview();
     if (mode.value === "reorder" && activePdf.value) void refreshPageOrder();
   },
   { flush: "post" },
@@ -485,10 +556,55 @@ watch(
 watch(
   [pageNumber, zoom],
   () => {
-    if (mode.value === "preview" && activePdf.value) void renderPreview();
+    if (hasPreview.value && activePdf.value) schedulePreview();
   },
   { flush: "post" },
 );
+watch(
+  [watermark, ranges],
+  () => {
+    if (mode.value !== "watermark") return;
+    resetResult();
+    schedulePreview();
+  },
+  { deep: true, flush: "post" },
+);
+
+function schedulePreview() {
+  const revision = ++watermarkPreviewRevision;
+  if (watermarkPreviewTimer) clearTimeout(watermarkPreviewTimer);
+  previewTasks.cancel();
+  watermarkPreviewPending.value =
+    mode.value === "watermark" && !!activePdf.value;
+  const timer = setTimeout(
+    () => {
+      if (revision !== watermarkPreviewRevision) return;
+      if (watermarkPreviewTimer === timer) watermarkPreviewTimer = undefined;
+      if (hasPreview.value && activePdf.value) void renderPreview(revision);
+      else watermarkPreviewPending.value = false;
+    },
+    mode.value === "watermark" ? 120 : 0,
+  );
+  watermarkPreviewTimer = timer;
+}
+
+function getWatermarkStamp(settings: PdfWatermarkSettings) {
+  const key = JSON.stringify([
+    settings.text,
+    settings.fontSize,
+    settings.color,
+  ]);
+  if (!watermarkStampPromise || key !== watermarkStampKey) {
+    watermarkStampKey = key;
+    watermarkStampPromise = renderPdfWatermarkStamp({ ...settings }).catch(
+      (reason) => {
+        if (watermarkStampKey === key) watermarkStampPromise = undefined;
+        throw reason;
+      },
+    );
+  }
+  return watermarkStampPromise;
+}
 
 function resetResult() {
   outputs.value = [];
@@ -763,6 +879,17 @@ async function processPdf() {
           Promise.all(inputFiles.map((file) => file.arrayBuffer())),
         );
       }
+      if (selectedMode === "watermark") {
+        const settings = { ...watermark.value };
+        validatePdfWatermarkSettings(settings);
+        const stamp = await task.wait(getWatermarkStamp(settings));
+        options.watermark = {
+          stamp,
+          opacity: settings.opacity,
+          angle: settings.angle,
+          placement: settings.placement,
+        };
+      }
       result = await runWorker(
         task,
         selectedMode as PdfOperation,
@@ -782,6 +909,10 @@ async function processPdf() {
 }
 
 function cancelWork() {
+  watermarkPreviewRevision += 1;
+  if (watermarkPreviewTimer) clearTimeout(watermarkPreviewTimer);
+  watermarkPreviewTimer = undefined;
+  watermarkPreviewPending.value = false;
   inputRevision += 1;
   validating.value = false;
   processingTasks.cancel();
@@ -800,6 +931,30 @@ function pdfErrorMessage(reason: unknown) {
     reason && typeof reason === "object" && "code" in reason
       ? reason.code
       : undefined;
+  if (code === "watermark-render")
+    return isEnglish.value
+      ? "The watermark could not be rendered. Shorten the text or use a smaller size, then try again."
+      : "无法绘制水印，请缩短文字或减小字号后重试。";
+  if (mode.value === "watermark") {
+    const message = reason instanceof Error ? reason.message : "";
+    if (/too long|shorten|font size/i.test(message))
+      return isEnglish.value
+        ? "The watermark is too large for one or more selected pages. Shorten it or reduce the font size."
+        : "水印在一个或多个选定页面上过大，请缩短文字或减小字号。";
+    if (/userunit|rotation|dimensions|cropbox/i.test(message))
+      return isEnglish.value
+        ? "One or more selected pages use unsupported PDF geometry. Watermarks support standard page units and right-angle rotation."
+        : "一个或多个选定页面使用了暂不支持的页面单位、裁剪尺寸或旋转方式。";
+    if (/invalid page range|between 1 and \d+|pdf page range/i.test(message))
+      return labels.value.watermarkRangeInvalid;
+    if (/png|checksum|chunk|image data/i.test(message))
+      return isEnglish.value
+        ? "The watermark image could not be validated. Check the text and try again."
+        : "无法验证水印图像，请检查水印文字后重试。";
+    return isEnglish.value
+      ? "The PDF could not be watermarked. Try standardizing the document and try again."
+      : "无法为此 PDF 添加水印，请另存为标准 PDF 后重试。";
+  }
   if (code === "no-text" && ocrEnabled.value)
     return isEnglish.value
       ? "OCR found no readable text. Try a clearer scan, another recognition language or a different page range. To preserve the original page in Word, choose Keep appearance."
@@ -860,10 +1015,14 @@ function pdfErrorMessage(reason: unknown) {
       : "无法处理此 PDF，请尝试其他文件。";
 }
 
-async function renderPreview() {
+async function renderPreview(revision = watermarkPreviewRevision) {
   const inputPdf = activePdf.value;
   const target = canvas.value;
-  if (!inputPdf || !target) return;
+  if (!inputPdf || !target) {
+    if (revision === watermarkPreviewRevision)
+      watermarkPreviewPending.value = false;
+    return;
+  }
   const task = previewTasks.start();
   let render: RenderTask | undefined;
   try {
@@ -878,6 +1037,12 @@ async function renderPreview() {
       pdf.getPage(Math.min(pageNumber.value, pdf.numPages)),
     );
     task.assertCurrent();
+    if (mode.value === "watermark" && page.userUnit !== 1)
+      throw new Error(
+        isEnglish.value
+          ? "Watermarks currently support PDFs with standard page units. Export this document as a standard PDF and try again."
+          : "水印暂支持标准页面单位，请将此文档另存为标准 PDF 后重试。",
+      );
     const viewport = getSafePdfViewport(page, zoom.value);
     target.width = Math.ceil(viewport.width);
     target.height = Math.ceil(viewport.height);
@@ -894,18 +1059,74 @@ async function renderPreview() {
     await task.wait(render.promise);
     stopRender();
     task.assertCurrent();
+    if (
+      mode.value === "watermark" &&
+      !watermarkError.value &&
+      watermarkPageSelected.value
+    ) {
+      const settings = { ...watermark.value };
+      const stamp = await task.wait(getWatermarkStamp(settings));
+      const image = await decodeImage(
+        new Blob([stamp.bytes], { type: "image/png" }),
+        task.signal,
+      );
+      try {
+        task.assertCurrent();
+        const scale = viewport.scale;
+        const placements = getPdfWatermarkPlacements(
+          viewport.width / scale,
+          viewport.height / scale,
+          stamp.width,
+          stamp.height,
+          settings.placement,
+          settings.angle,
+        );
+        context.save();
+        context.globalAlpha = settings.opacity;
+        for (const placement of placements) {
+          context.save();
+          context.translate(
+            placement.centerX * scale,
+            placement.centerY * scale,
+          );
+          context.rotate((-placement.angle * Math.PI) / 180);
+          context.drawImage(
+            image.source,
+            (-placement.width * scale) / 2,
+            (-placement.height * scale) / 2,
+            placement.width * scale,
+            placement.height * scale,
+          );
+          context.restore();
+        }
+        context.restore();
+      } finally {
+        image.close();
+      }
+    }
   } catch (reason) {
-    if (task.ownsState() && !isPdfCancellation(reason)) {
+    if (
+      revision === watermarkPreviewRevision &&
+      task.ownsState() &&
+      !isPdfCancellation(reason)
+    ) {
       if (reason instanceof Error && reason.name === "TimeoutError")
         previewDocuments.clear();
       error.value =
-        reason instanceof Error && reason.name === "TimeoutError"
+        mode.value === "watermark" ||
+        (reason instanceof Error && reason.name === "TimeoutError")
           ? pdfErrorMessage(reason)
           : isEnglish.value
             ? "Preview failed. The PDF may be damaged or encrypted."
             : "预览失败。PDF 可能已损坏或设有密码。";
     }
   } finally {
+    if (
+      revision === watermarkPreviewRevision &&
+      (task.isCurrent() ||
+        (task.ownsState() && task.signal.reason?.name === "TimeoutError"))
+    )
+      watermarkPreviewPending.value = false;
     if (render) {
       void render.promise
         .catch(() => undefined)
@@ -1094,6 +1315,7 @@ onBeforeUnmount(() => {
             mode === 'extract' ||
             mode === 'delete' ||
             mode === 'rotate' ||
+            mode === 'watermark' ||
             isConversion
           "
           class="options"
@@ -1118,12 +1340,27 @@ onBeforeUnmount(() => {
                   : ocrEnabled
                     ? labels.ocrRangesHint
                     : labels.conversionRangesHint
-                : mode === "rotate"
-                  ? labels.rotateRangeHint
-                  : labels.rangesHint
+                : mode === "watermark"
+                  ? labels.watermarkRangesHint
+                  : mode === "rotate"
+                    ? labels.rotateRangeHint
+                    : labels.rangesHint
             }}
           </p>
         </div>
+        <PdfWatermarkOptions
+          v-if="mode === 'watermark'"
+          v-model="watermark"
+          :disabled="busy"
+          :english="isEnglish"
+        />
+        <p
+          v-if="watermarkError"
+          class="field-hint validation-hint"
+          role="alert"
+        >
+          {{ watermarkError }}
+        </p>
         <div v-if="mode === 'pdf-to-word'" class="options">
           <label class="field-label" for="pdf-word-mode">{{
             labels.wordMode
@@ -1313,11 +1550,23 @@ onBeforeUnmount(() => {
       </section>
 
       <section class="panel result-panel">
-        <template v-if="mode === 'preview'">
+        <template v-if="hasPreview">
           <div class="panel-heading">
             <div>
-              <p class="eyebrow">{{ labels.previewLabel }}</p>
-              <h2>{{ labels.previewLabel }}</h2>
+              <p class="eyebrow">
+                {{
+                  mode === "watermark"
+                    ? labels.watermarkPreview
+                    : labels.previewLabel
+                }}
+              </p>
+              <h2>
+                {{
+                  mode === "watermark"
+                    ? labels.watermarkPreview
+                    : labels.previewLabel
+                }}
+              </h2>
             </div>
             <Eye :size="19" class="muted-icon" />
           </div>
@@ -1356,6 +1605,9 @@ onBeforeUnmount(() => {
             <div class="canvas-scroll">
               <canvas
                 ref="canvas"
+                :data-testid="
+                  mode === 'watermark' ? 'pdf-watermark-preview' : undefined
+                "
                 :aria-label="labels.previewLabel + ' ' + pageNumber"
               ></canvas>
             </div>
@@ -1363,8 +1615,22 @@ onBeforeUnmount(() => {
           <div v-else class="empty-preview">
             <Eye :size="28" /><span>{{ labels.previewHelp }}</span>
           </div>
+          <p v-if="watermarkPreviewPending" class="field-hint" role="status">
+            {{ labels.watermarkUpdating }}
+          </p>
+          <p
+            v-else-if="
+              mode === 'watermark' &&
+              activePdf &&
+              !watermarkPageSelected &&
+              !watermarkError
+            "
+            class="field-hint"
+          >
+            {{ labels.watermarkNotSelected }}
+          </p>
         </template>
-        <template v-else-if="outputs.length">
+        <template v-if="outputs.length">
           <p
             v-if="mode === 'pdf-to-text' && useOcr"
             class="conversion-warning"
@@ -1437,7 +1703,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </template>
-        <div v-else class="empty-preview">
+        <div v-else-if="!hasPreview" class="empty-preview">
           <FileText :size="30" /><span>{{
             isEnglish
               ? "Results will appear here when processing is complete."
@@ -1827,6 +2093,9 @@ p {
   color: #818d9c;
   font-size: 11px;
   line-height: 1.5;
+}
+.validation-hint {
+  color: #b43e3e;
 }
 .action-row {
   display: flex;

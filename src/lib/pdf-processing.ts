@@ -1,6 +1,14 @@
 import type { PDFDocument } from "pdf-lib";
-import type { PdfOperation, PdfWorkerOutput } from "./pdf-types";
-import { validatePdfPageCount } from "./pdf-runtime";
+import type {
+  PdfOperation,
+  PdfWorkerOptions,
+  PdfWorkerOutput,
+} from "./pdf-types";
+import { PDF_RENDER_LIMITS, validatePdfPageCount } from "./pdf-runtime";
+import {
+  getPdfWatermarkPlacements,
+  validatePdfWatermarkOptions,
+} from "./pdf-watermark";
 
 export function parsePageGroups(value: string, pageCount: number): number[][] {
   validatePdfPageCount(pageCount, "document");
@@ -52,15 +60,20 @@ function fileStem(name: string): string {
 export async function processPdf(
   operation: PdfOperation,
   files: File[],
-  options: {
-    ranges?: string;
-    angle?: number;
-    order?: string;
-    imageBytes?: ArrayBuffer[];
-  },
+  options: PdfWorkerOptions,
   onProgress: (progress: number, message: string) => void,
 ): Promise<PdfWorkerOutput[]> {
-  const { PDFDocument, degrees } = await import("pdf-lib");
+  const {
+    PDFDocument,
+    degrees,
+    PDFName,
+    PDFNumber,
+    pushGraphicsState,
+    popGraphicsState,
+    rectangle,
+    clip,
+    endPath,
+  } = await import("pdf-lib");
   const outputs: PdfWorkerOutput[] = [];
   const load = async (file: File) => {
     const document = await PDFDocument.load(await file.arrayBuffer(), {
@@ -146,6 +159,134 @@ export async function processPdf(
     outputs.push(
       toOutput(fileStem(files[0].name) + "-rotated.pdf", await document.save()),
     );
+  } else if (operation === "watermark") {
+    if (files.length !== 1) throw new Error("Select one PDF file.");
+    validatePdfWatermarkOptions(options.watermark);
+    const watermark = options.watermark!;
+    if (files[0].size > PDF_RENDER_LIMITS.maxExportBytes)
+      throw new Error("The watermark PDF must be no larger than 200 MB.");
+    const document = await load(files[0]);
+    const selected = options.ranges?.trim()
+      ? [
+          ...new Set(
+            parsePageGroups(options.ranges, document.getPageCount()).flat(),
+          ),
+        ]
+      : document.getPageIndices();
+    const pages = selected.map((index) => {
+      const page = document.getPage(index);
+      const userUnitObject = page.node.getInheritableAttribute(
+        PDFName.of("UserUnit"),
+      );
+      if (userUnitObject) {
+        const userUnit = document.context.lookup(userUnitObject);
+        if (!(userUnit instanceof PDFNumber) || userUnit.asNumber() !== 1)
+          throw new Error(
+            "Watermarks require PDF pages with UserUnit equal to 1.",
+          );
+      }
+      const rawRotation = page.getRotation().angle;
+      if (!Number.isFinite(rawRotation) || rawRotation % 90 !== 0)
+        throw new Error(
+          "Watermarks require page rotation in multiples of 90 degrees.",
+        );
+      const rotation = ((rawRotation % 360) + 360) % 360;
+      const media = page.getMediaBox(),
+        crop = page.getCropBox();
+      if (
+        ![media, crop].every(
+          (box) =>
+            [box.x, box.y, box.width, box.height].every(Number.isFinite) &&
+            box.width > 0 &&
+            box.height > 0,
+        )
+      )
+        throw new Error("This PDF page has invalid dimensions.");
+      // Viewers show only the overlap of CropBox and MediaBox. Keep both boxes unchanged.
+      const left = Math.max(media.x, crop.x),
+        bottom = Math.max(media.y, crop.y);
+      const right = Math.min(media.x + media.width, crop.x + crop.width);
+      const top = Math.min(media.y + media.height, crop.y + crop.height);
+      const width = right - left,
+        height = top - bottom;
+      const placements = getPdfWatermarkPlacements(
+        rotation % 180 ? height : width,
+        rotation % 180 ? width : height,
+        watermark.stamp.width,
+        watermark.stamp.height,
+        watermark.placement,
+        watermark.angle,
+      );
+      return {
+        page,
+        index,
+        rotation,
+        left,
+        bottom,
+        right,
+        top,
+        width,
+        height,
+        placements,
+      };
+    });
+    let image;
+    try {
+      image = await document.embedPng(watermark.stamp.bytes);
+    } catch {
+      throw new Error("Watermark data must be a valid PNG.");
+    }
+    onProgress(10, "Preparing watermark");
+    for (const [index, item] of pages.entries()) {
+      // pdf-lib normalizes loaded content streams with q/Q before appending this stream,
+      // so an existing page transform or clipping path cannot affect the new overlay.
+      item.page.pushOperators(
+        pushGraphicsState(),
+        rectangle(item.left, item.bottom, item.width, item.height),
+        clip(),
+        endPath(),
+      );
+      for (const stamp of item.placements) {
+        let centerX: number, centerY: number;
+        if (item.rotation === 90) {
+          centerX = item.left + stamp.centerY;
+          centerY = item.bottom + stamp.centerX;
+        } else if (item.rotation === 180) {
+          centerX = item.right - stamp.centerX;
+          centerY = item.bottom + stamp.centerY;
+        } else if (item.rotation === 270) {
+          centerX = item.right - stamp.centerY;
+          centerY = item.top - stamp.centerX;
+        } else {
+          centerX = item.left + stamp.centerX;
+          centerY = item.top - stamp.centerY;
+        }
+        const angle = stamp.angle + item.rotation,
+          radians = (angle * Math.PI) / 180;
+        const cosine = Math.cos(radians),
+          sine = Math.sin(radians);
+        item.page.drawImage(image, {
+          x: centerX - (cosine * stamp.width) / 2 + (sine * stamp.height) / 2,
+          y: centerY - (sine * stamp.width) / 2 - (cosine * stamp.height) / 2,
+          width: stamp.width,
+          height: stamp.height,
+          rotate: degrees(angle),
+          opacity: watermark.opacity,
+        });
+      }
+      item.page.pushOperators(popGraphicsState());
+      onProgress(
+        10 + Math.round(((index + 1) / pages.length) * 80),
+        "Watermarking page " +
+          (item.index + 1) +
+          " of " +
+          document.getPageCount(),
+      );
+    }
+    const bytes = await document.save();
+    if (bytes.byteLength > PDF_RENDER_LIMITS.maxExportBytes)
+      throw new Error("The watermarked PDF exceeds the 200 MB output limit.");
+    outputs.push(toOutput(fileStem(files[0].name) + "-watermarked.pdf", bytes));
   } else if (operation === "reorder") {
     if (files.length !== 1) throw new Error("Select one PDF file.");
     const source = await load(files[0]);
