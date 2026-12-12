@@ -7,6 +7,7 @@ test("editable Word keeps covered text behind later shapes and images", async ({
   page,
 }) => {
   await page.goto("/tools/pdf-to-word");
+  await page.locator("#pdf-word-mode").selectOption("editable");
   const bluePng = await page.evaluate(() => {
     const canvas = document.createElement("canvas");
     canvas.width = canvas.height = 2;

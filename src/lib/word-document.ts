@@ -1,6 +1,6 @@
 import { strToU8, zipSync } from "fflate";
 import { getTextLines, type TextLine } from "./text-layout";
-import { getEditableBlocks } from "./document-layout";
+import { getEditableBlocks, type FlowBlock } from "./document-layout";
 
 export interface PositionedText {
   text: string;
@@ -19,11 +19,22 @@ export interface PositionedText {
   color?: string;
 }
 
+export interface ConversionPicture {
+  bytes: Uint8Array;
+  /** Displayed dimensions and position in PDF points, not raster pixels. */
+  width: number;
+  height: number;
+  type: "png" | "jpeg";
+  x: number;
+  y: number;
+}
+
 export interface ConversionPage {
   number: number;
   width: number;
   height: number;
   items: PositionedText[];
+  pictures?: ConversionPicture[];
   image?: {
     bytes: Uint8Array;
     width: number;
@@ -104,6 +115,19 @@ function preflightWordSize(pages: ConversionPage[], mode: WordMode): void {
   };
   for (const page of pages) {
     estimatedBytes += page.image?.bytes.byteLength ?? 0;
+    if (mode === "reflow") {
+      if (
+        page.pictures &&
+        (!Array.isArray(page.pictures) || page.pictures.length > 64)
+      )
+        throw new Error(
+          "Each PDF page supports no more than 64 inline pictures.",
+        );
+      for (const picture of page.pictures ?? []) {
+        validatePicture(picture);
+        estimatedBytes += picture.bytes.byteLength + 4096;
+      }
+    }
     checkBudget();
     if (mode === "appearance") continue;
     for (const item of page.items) {
@@ -346,16 +370,134 @@ function flowMargin(page: ConversionPage): number {
   return Math.min(36, page.width * 0.08, page.height * 0.08);
 }
 
+function flowPicturePositions(page: ConversionPage, blocks: FlowBlock[]) {
+  const positions = new Map<
+    number,
+    { picture: ConversionPicture; index: number; column: number }[]
+  >();
+  if (!page.pictures?.length) return positions;
+  const anchors = blocks.flatMap((block) =>
+    (block.type === "paragraph"
+      ? block.lines.map((line) => [line])
+      : [block.rows.flat()]
+    ).map((lines) => ({
+      y: Math.min(...lines.map((line) => line.y)),
+      bottom: Math.max(...lines.map((line) => line.y + line.height)),
+      left: Math.min(
+        ...lines.flatMap((line) => line.items.map((item) => item.x)),
+      ),
+      right: Math.max(
+        ...lines.flatMap((line) =>
+          line.items.map((item) => item.x + item.width),
+        ),
+      ),
+    })),
+  );
+  // Spanning headings, tables and footers bound the column bands. A return to
+  // an earlier y inside a band marks the next column in the recovered reading order.
+  const bands: { start: number; end: number; top: number; bottom: number }[] =
+    [];
+  let start = 0,
+    top = -Infinity;
+  anchors.forEach((anchor, index) => {
+    if (anchor.right - anchor.left <= page.width * 0.55) return;
+    if (start < index) bands.push({ start, end: index, top, bottom: anchor.y });
+    start = index + 1;
+    top = anchor.bottom;
+  });
+  if (start < anchors.length)
+    bands.push({ start, end: anchors.length, top, bottom: Infinity });
+  (page.pictures ?? []).forEach((picture, index) => {
+    const band = bands.find(
+      (band) => picture.y >= band.top && picture.y < band.bottom,
+    );
+    let first = 0,
+      end = anchors.length;
+    if (band) {
+      const columns: {
+        start: number;
+        end: number;
+        left: number;
+        right: number;
+      }[] = [];
+      for (let cursor = band.start; cursor < band.end; cursor++) {
+        const anchor = anchors[cursor];
+        const previous = columns[columns.length - 1];
+        if (
+          !previous ||
+          (anchor.y <= anchors[cursor - 1].y &&
+            (anchor.left >= anchors[cursor - 1].right ||
+              anchor.right <= anchors[cursor - 1].left))
+        )
+          columns.push({
+            start: cursor,
+            end: cursor + 1,
+            left: anchor.left,
+            right: anchor.right,
+          });
+        else {
+          previous.end = cursor + 1;
+          previous.left = Math.min(previous.left, anchor.left);
+          previous.right = Math.max(previous.right, anchor.right);
+        }
+      }
+      const gap = (column: (typeof columns)[number]) =>
+        Math.max(
+          0,
+          column.left - picture.x - picture.width,
+          picture.x - column.right,
+        );
+      const center = (column: (typeof columns)[number]) =>
+        Math.abs(column.left + column.right - picture.x * 2 - picture.width);
+      const column = columns.sort(
+        (a, b) => gap(a) - gap(b) || center(a) - center(b),
+      )[0]!;
+      first = column.start;
+      end = column.end;
+    }
+    let position = first;
+    while (position < end && anchors[position].y < picture.y) position++;
+    const atPosition = positions.get(position) ?? [];
+    atPosition.push({ picture, index, column: first });
+    positions.set(position, atPosition);
+  });
+  for (const pictures of positions.values())
+    pictures.sort(
+      (a, b) =>
+        a.column - b.column ||
+        a.picture.y - b.picture.y ||
+        a.picture.x - b.picture.x,
+    );
+  return positions;
+}
+
 function flowParagraphs(page: ConversionPage, pageIndex: number): string[] {
   const blocks = getEditableBlocks(page);
-  if (!blocks.length)
-    return page.image ? [imageParagraph(page, pageIndex)] : ["<w:p/>"];
+  if (!blocks.length && page.image) return [imageParagraph(page, pageIndex)];
   const paragraphs: string[] = [];
+  const pictures = flowPicturePositions(page, blocks);
+  let position = 0;
+  const appendPictures = () => {
+    for (const { picture, index } of pictures.get(position) ?? [])
+      paragraphs.push(inlinePictureParagraph(picture, page, pageIndex, index));
+  };
   for (const block of blocks) {
     if (block.type === "paragraph") {
-      paragraphs.push(flowParagraph(block.lines));
+      let lines: TextLine[] = [];
+      for (const line of block.lines) {
+        if (pictures.has(position)) {
+          if (lines.length) paragraphs.push(flowParagraph(lines));
+          lines = [];
+          appendPictures();
+        }
+        lines.push(line);
+        position++;
+      }
+      if (lines.length) paragraphs.push(flowParagraph(lines));
       continue;
     }
+    appendPictures();
+    position++;
     const columns = block.rows[0].length;
     const starts = Array(columns).fill(Infinity) as number[];
     const ends = Array(columns).fill(-Infinity) as number[];
@@ -406,12 +548,67 @@ function flowParagraphs(page: ConversionPage, pageIndex: number): string[] {
         "</w:tbl>",
     );
   }
+  appendPictures();
   // Section properties must stay in a body paragraph, never in a table cell.
-  if (blocks[blocks.length - 1].type === "table")
+  if (paragraphs[paragraphs.length - 1]?.startsWith("<w:tbl>"))
     paragraphs.push(
       '<w:p><w:pPr><w:spacing w:before="0" w:after="0" w:line="20" w:lineRule="exact"/></w:pPr></w:p>',
     );
-  return paragraphs;
+  return paragraphs.length ? paragraphs : ["<w:p/>"];
+}
+
+function validatePicture(picture: ConversionPicture): void {
+  if (
+    !picture ||
+    ![picture.x, picture.y].every(
+      (value) => Number.isFinite(value) && value >= 0,
+    )
+  )
+    throw new Error(
+      "Each inline picture needs a finite position on the PDF page.",
+    );
+  validateImage(picture);
+}
+
+function inlinePictureParagraph(
+  picture: ConversionPicture,
+  page: ConversionPage,
+  pageIndex: number,
+  pictureIndex: number,
+): string {
+  validatePicture(picture);
+  const availableWidth = page.width - flowMargin(page) * 2;
+  const availableHeight = Math.max(1, page.height - flowMargin(page) * 2 - 16);
+  const scale = Math.min(
+    1,
+    availableWidth / picture.width,
+    availableHeight / picture.height,
+  );
+  const cx = Math.max(1, Math.round(picture.width * scale * 12700));
+  const cy = Math.max(1, Math.round(picture.height * scale * 12700));
+  const id = 1000 + pageIndex * 64 + pictureIndex;
+  const relationship = "picture" + (pageIndex + 1) + "-" + (pictureIndex + 1);
+  return (
+    '<w:p><w:pPr><w:spacing w:before="0" w:after="100"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="' +
+    cx +
+    '" cy="' +
+    cy +
+    '"/><wp:effectExtent l="0" t="0" r="0" b="0"/><wp:docPr id="' +
+    id +
+    '" name="PDF picture ' +
+    (pictureIndex + 1) +
+    '"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="' +
+    id +
+    '" name="Picture ' +
+    (pictureIndex + 1) +
+    '"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="' +
+    relationship +
+    '"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="' +
+    cx +
+    '" cy="' +
+    cy +
+    '"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>'
+  );
 }
 
 function section(
@@ -502,7 +699,14 @@ export function createWordDocument(
     throw new Error("Choose editable, reflow or appearance Word export.");
   validatePages(pages, mode === "appearance" ? 50 : 100);
   preflightWordSize(pages, mode);
-  if (mode !== "appearance" && !pages.some((page) => getTextLines(page).length))
+  if (
+    mode !== "appearance" &&
+    !pages.some(
+      (page) =>
+        getTextLines(page).length ||
+        (mode === "reflow" && page.pictures?.length),
+    )
+  )
     throw new Error(
       "No editable text was found. Scanned PDFs need OCR; use appearance mode to preserve their pages.",
     );
@@ -538,6 +742,35 @@ export function createWordDocument(
           name +
           '"/>',
       );
+    }
+    if (mode === "reflow" && (!page.image || getTextLines(page).length)) {
+      (page.pictures ?? []).forEach((picture, pictureIndex) => {
+        const name =
+          "media/picture-" +
+          (index + 1) +
+          "-" +
+          (pictureIndex + 1) +
+          "." +
+          picture.type;
+        files["word/" + name] = picture.bytes;
+        totalBytes += picture.bytes.byteLength;
+        if (totalBytes > MAX_BYTES)
+          throw new Error(
+            "The Word result exceeds 200 MB. Convert fewer pages.",
+          );
+        imageTypes.add(picture.type);
+        relationships.push(
+          '<Relationship Id="picture' +
+            (index + 1) +
+            "-" +
+            (pictureIndex + 1) +
+            '" Type="' +
+            OFFICE_REL +
+            '/image" Target="' +
+            name +
+            '"/>',
+        );
+      });
     }
     if (index < pages.length - 1) {
       // Section properties belong to the last paragraph, so no extra blank paragraph is needed.

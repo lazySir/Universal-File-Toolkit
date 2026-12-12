@@ -140,6 +140,392 @@ describe("PDF text reconstruction", () => {
 });
 
 describe("Word document export", () => {
+  it("retains an original picture-only page as a standalone inline picture in reflow", () => {
+    const picture = {
+      bytes: Uint8Array.of(137, 80, 78, 71),
+      type: "png" as const,
+      x: 0,
+      y: 0,
+      width: 612,
+      height: 792,
+    };
+    const bytes = createWordDocument(
+      [{ ...page([]), pictures: [picture] }],
+      "reflow",
+    );
+    expect(xml(bytes)).toContain("<wp:inline");
+    expect(xml(bytes)).not.toContain("<wp:anchor");
+    expect(xml(bytes)).not.toContain("<w:txbxContent>");
+    expect(unzipSync(bytes)["word/media/picture-1-1.png"]).toEqual(
+      picture.bytes,
+    );
+    expect(() => createWordDocument([page([])], "reflow")).toThrow(
+      /No editable text/,
+    );
+  });
+
+  it("inserts independently editable inline pictures between source text lines", () => {
+    const picture = {
+      bytes: Uint8Array.of(137, 80, 78, 71),
+      type: "png" as const,
+      x: 40,
+      y: 42,
+      width: 160,
+      height: 80,
+    };
+    const bytes = createWordDocument(
+      [
+        {
+          ...page([
+            item("Before picture", 40, 30),
+            item("After picture", 40, 46),
+          ]),
+          pictures: [picture],
+        },
+      ],
+      "reflow",
+    );
+    const archive = unzipSync(bytes);
+    const document = xml(bytes);
+    expect(document).toContain("<wp:inline");
+    expect(document).not.toContain("<wp:anchor");
+    expect(document).not.toContain("<w:txbxContent>");
+    expect(document.indexOf("Before picture")).toBeLessThan(
+      document.indexOf("<wp:inline"),
+    );
+    expect(document.indexOf("<wp:inline")).toBeLessThan(
+      document.indexOf("After picture"),
+    );
+    expect(document.match(/<w:p>/g)).toHaveLength(3);
+    expect(document).toContain('cx="2032000" cy="1016000"');
+    expect(archive["word/media/picture-1-1.png"]).toEqual(picture.bytes);
+    expect(xml(bytes, "word/_rels/document.xml.rels")).toContain(
+      'Id="picture1-1"',
+    );
+    expect(xml(bytes, "[Content_Types].xml")).toContain(
+      'Extension="png" ContentType="image/png"',
+    );
+  });
+
+  it.each([
+    [
+      330,
+      70,
+      [
+        "Left first",
+        "Left second",
+        "Right first",
+        "picture1-1",
+        "Right second",
+      ],
+    ],
+    [
+      40,
+      110,
+      [
+        "Left first",
+        "Left second",
+        "picture1-1",
+        "Right first",
+        "Right second",
+      ],
+    ],
+  ])(
+    "keeps the picture at x=%s in its source column reading order",
+    (x, y, expected) => {
+      const document = xml(
+        createWordDocument(
+          [
+            {
+              ...page([
+                item("Left first", 40, 50, { width: 120 }),
+                item("Left second", 40, 90, { width: 120 }),
+                item("Right first", 330, 60, { width: 120 }),
+                item("Right second", 330, 100, { width: 120 }),
+              ]),
+              pictures: [
+                {
+                  bytes: Uint8Array.of(1),
+                  type: "png",
+                  x,
+                  y,
+                  width: 100,
+                  height: 10,
+                },
+              ],
+            },
+          ],
+          "reflow",
+        ),
+      );
+      expect(
+        [
+          ...document.matchAll(
+            /<w:t[^>]*>([^<]*)<\/w:t>|<a:blip r:embed="([^"]+)"/g,
+          ),
+        ].map((match) => match[1] ?? match[2]),
+      ).toEqual(expected);
+    },
+  );
+
+  it("places pictures in both columns independently when their vertical order differs", () => {
+    const document = xml(
+      createWordDocument(
+        [
+          {
+            ...page([
+              item("Left first", 40, 50, { width: 120 }),
+              item("Left second", 40, 90, { width: 120 }),
+              item("Right first", 330, 60, { width: 120 }),
+              item("Right second", 330, 100, { width: 120 }),
+            ]),
+            pictures: [
+              {
+                bytes: Uint8Array.of(1),
+                type: "png",
+                x: 40,
+                y: 110,
+                width: 100,
+                height: 10,
+              },
+              {
+                bytes: Uint8Array.of(2),
+                type: "png",
+                x: 330,
+                y: 40,
+                width: 100,
+                height: 10,
+              },
+              {
+                bytes: Uint8Array.of(3),
+                type: "png",
+                x: 330,
+                y: 80,
+                width: 100,
+                height: 10,
+              },
+            ],
+          },
+        ],
+        "reflow",
+      ),
+    );
+    expect(
+      [
+        ...document.matchAll(
+          /<w:t[^>]*>([^<]*)<\/w:t>|<a:blip r:embed="([^"]+)"/g,
+        ),
+      ].map((match) => match[1] ?? match[2]),
+    ).toEqual([
+      "Left first",
+      "Left second",
+      "picture1-1",
+      "picture1-2",
+      "Right first",
+      "picture1-3",
+      "Right second",
+    ]);
+  });
+
+  it("keeps column pictures between spanning headings and footers", () => {
+    const document = xml(
+      createWordDocument(
+        [
+          {
+            ...page([
+              item("Report heading", 40, 20, { width: 530 }),
+              item("Left first", 40, 50, { width: 120 }),
+              item("Left second", 40, 90, { width: 120 }),
+              item("Right first", 330, 60, { width: 120 }),
+              item("Right second", 330, 100, { width: 120 }),
+              item("Report footer", 40, 150, { width: 530 }),
+            ]),
+            pictures: [
+              {
+                bytes: Uint8Array.of(1),
+                type: "png",
+                x: 40,
+                y: 110,
+                width: 100,
+                height: 10,
+              },
+              {
+                bytes: Uint8Array.of(2),
+                type: "png",
+                x: 330,
+                y: 40,
+                width: 100,
+                height: 10,
+              },
+            ],
+          },
+        ],
+        "reflow",
+      ),
+    );
+    expect(
+      [
+        ...document.matchAll(
+          /<w:t[^>]*>([^<]*)<\/w:t>|<a:blip r:embed="([^"]+)"/g,
+        ),
+      ].map((match) => match[1] ?? match[2]),
+    ).toEqual([
+      "Report heading",
+      "Left first",
+      "Left second",
+      "picture1-1",
+      "picture1-2",
+      "Right first",
+      "Right second",
+      "Report footer",
+    ]);
+  });
+
+  it("recognizes the next column when its first line matches the previous column's last y", () => {
+    const document = xml(
+      createWordDocument(
+        [
+          {
+            ...page([
+              item("Left first", 40, 50, { width: 120 }),
+              item("Left second", 40, 90, { width: 120 }),
+              item("Right first", 330, 90, { width: 120 }),
+              item("Right second", 330, 130, { width: 120 }),
+            ]),
+            pictures: [
+              {
+                bytes: Uint8Array.of(1),
+                type: "png",
+                x: 330,
+                y: 70,
+                width: 100,
+                height: 10,
+              },
+            ],
+          },
+        ],
+        "reflow",
+      ),
+    );
+    expect(
+      [
+        ...document.matchAll(
+          /<w:t[^>]*>([^<]*)<\/w:t>|<a:blip r:embed="([^"]+)"/g,
+        ),
+      ].map((match) => match[1] ?? match[2]),
+    ).toEqual([
+      "Left first",
+      "Left second",
+      "picture1-1",
+      "Right first",
+      "Right second",
+    ]);
+  });
+
+  it("splits continuous single-column paragraphs around each independent picture", () => {
+    const document = xml(
+      createWordDocument(
+        [
+          {
+            ...page([
+              item("First line", 40, 30),
+              item("Second line", 40, 46),
+              item("Third line", 40, 62),
+            ]),
+            pictures: [
+              {
+                bytes: Uint8Array.of(1),
+                type: "png",
+                x: 40,
+                y: 42,
+                width: 100,
+                height: 2,
+              },
+              {
+                bytes: Uint8Array.of(2),
+                type: "png",
+                x: 40,
+                y: 58,
+                width: 100,
+                height: 2,
+              },
+            ],
+          },
+        ],
+        "reflow",
+      ),
+    );
+    expect(
+      [
+        ...document.matchAll(
+          /<w:t[^>]*>([^<]*)<\/w:t>|<a:blip r:embed="([^"]+)"/g,
+        ),
+      ].map((match) => match[1] ?? match[2]),
+    ).toEqual([
+      "First line",
+      "picture1-1",
+      "Second line",
+      "picture1-2",
+      "Third line",
+    ]);
+    expect(document.match(/<w:p>/g)).toHaveLength(5);
+  });
+
+  it("fits wide pictures to the flowing page while retaining their aspect ratio and section breaks", () => {
+    const picture = {
+      bytes: Uint8Array.of(255, 216, 255),
+      type: "jpeg" as const,
+      x: 0,
+      y: 90,
+      width: 1080,
+      height: 200,
+    };
+    const bytes = createWordDocument(
+      [
+        { ...page([item("Caption", 40, 30)]), pictures: [picture] },
+        page([item("Next page", 40, 30)], 2),
+      ],
+      "reflow",
+    );
+    const document = xml(bytes);
+    expect(document).toContain('cx="6858000" cy="1270000"');
+    expect(document.match(/<w:sectPr>/g)).toHaveLength(2);
+    expect(document.indexOf("<wp:inline")).toBeLessThan(
+      document.indexOf("Next page"),
+    );
+    expect(unzipSync(bytes)["word/media/picture-1-1.jpeg"]).toEqual(
+      picture.bytes,
+    );
+  });
+
+  it("bounds picture allocations before packaging and rejects invalid positions", () => {
+    const picture = {
+      bytes: Uint8Array.of(1),
+      type: "png" as const,
+      x: NaN,
+      y: 10,
+      width: 100,
+      height: 100,
+    };
+    expect(() =>
+      createWordDocument(
+        [{ ...page([item("Body", 40, 30)]), pictures: [picture] }],
+        "reflow",
+      ),
+    ).toThrow(/picture/i);
+    const large = {
+      ...picture,
+      x: 10,
+      bytes: new Uint8Array(200 * 1024 * 1024),
+    };
+    expect(() =>
+      createWordDocument(
+        [{ ...page([item("Body", 40, 30)]), pictures: [large] }],
+        "reflow",
+      ),
+    ).toThrow(/200 MB|memory/i);
+  });
+
   it("exports flowing paragraphs that can be edited continuously with styled runs", () => {
     const document = xml(
       createWordDocument(

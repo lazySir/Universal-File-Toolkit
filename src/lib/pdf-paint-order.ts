@@ -60,7 +60,7 @@ function glyphText(value: unknown): string {
 }
 
 /**
- * Filled paths and images painted over earlier text cannot be moved behind it.
+ * Paths and images painted over earlier text cannot be moved behind it.
  * PDF.js 6.5 constructPath includes its painting operation and local min/max box.
  * Bounds are deliberately conservative: complex shapes can cause a page fallback.
  */
@@ -98,6 +98,9 @@ export function hasTextOcclusionRisk(
   let alignmentWork = 0;
   let uncertainAlignment = false;
   const textBounds = items
+    // PDF.js inserts wide spaces between table cells. They have no painted
+    // glyphs; a divider through that gap cannot cover any source letters.
+    .filter((item) => matchingText(item.text).length > 0)
     .map((item) => {
       const text = matchingText(item.text);
       let start = -1;
@@ -159,6 +162,7 @@ export function hasTextOcclusionRisk(
     ops.closeFillStroke,
     ops.closeEOFillStroke,
   ]);
+  const strokeOps = new Set([ops.stroke, ops.closeStroke]);
   const imageOps = new Set([
     ops.paintImageXObject,
     ops.paintInlineImageXObject,
@@ -197,6 +201,13 @@ export function hasTextOcclusionRisk(
       matrix = stack.pop();
     } else if (
       operation === ops.constructPath &&
+      strokeOps.has(args[0] as number)
+    ) {
+      // Path min/max excludes stroke width, caps and joins. Even a zero-height
+      // line can hide a whole word, so retain uncertainty after earlier text.
+      if (intersectsEarlierText(undefined, index)) return true;
+    } else if (
+      operation === ops.constructPath &&
       fillOps.has(args[0] as number)
     ) {
       const bounds = numbers(args[2], 4);
@@ -218,7 +229,8 @@ export function hasTextOcclusionRisk(
     } else if (
       complexImageOps.has(operation) ||
       operation === ops.shadingFill ||
-      fillOps.has(operation)
+      fillOps.has(operation) ||
+      strokeOps.has(operation)
     ) {
       // These paints have no standalone bounds in the operator-list contract.
       if (intersectsEarlierText(undefined, index)) return true;

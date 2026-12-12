@@ -21,8 +21,10 @@ import type { OcrLanguage, OcrPage } from "./ocr";
 import { cleanOcrBackground } from "./ocr-background";
 import { hasTextOcclusionRisk } from "./pdf-paint-order";
 import { hasUnsupportedTextVisibility } from "./pdf-text-visibility";
+import type { PdfVisibilityFont } from "./pdf-text-visibility";
+import { extractPdfPictures } from "./pdf-pictures";
 
-export type PdfWordMode = WordMode | "ocr" | "ocr-layout";
+export type PdfWordMode = WordMode | "smart" | "ocr" | "ocr-layout";
 export const PDF_OCR_MAX_PAGES = 10;
 
 type OcrOperators = {
@@ -153,6 +155,7 @@ export interface PdfConversionResult {
       | "partial-text"
       | "layout-fallback"
       | "reflow-layout"
+      | "smart-ocr"
       | "ocr-layout"
       | "ocr-text-only"
       | "ocr-preserved-text"
@@ -527,12 +530,20 @@ export async function convertPdf(
 ): Promise<PdfConversionResult> {
   const { task } = options;
   task.assertCurrent();
-  const mode = options.wordMode ?? "editable";
+  const mode = options.wordMode ?? "smart";
+  const smart = options.kind === "word" && mode === "smart";
   const imageType = options.imageType ?? "png";
   const scale = options.scale ?? 1.5;
   if (
     !["word", "text", "images"].includes(options.kind) ||
-    !["editable", "appearance", "reflow", "ocr", "ocr-layout"].includes(mode) ||
+    ![
+      "smart",
+      "editable",
+      "appearance",
+      "reflow",
+      "ocr",
+      "ocr-layout",
+    ].includes(mode) ||
     (options.ocr !== undefined &&
       !["eng", "chi_sim+eng"].includes(options.ocr.language)) ||
     !["png", "jpeg"].includes(imageType) ||
@@ -549,13 +560,15 @@ export async function convertPdf(
     options.kind === "images" ||
     (options.kind === "word" && mode === "appearance");
   const usesOcr =
+    smart ||
     (options.kind === "word" && (mode === "ocr" || mode === "ocr-layout")) ||
     (options.kind === "text" && options.ocr !== undefined);
-  const maximum = usesOcr
-    ? PDF_OCR_MAX_PAGES
-    : options.kind === "text"
-      ? 100
-      : PDF_RENDER_LIMITS.maxExportPages;
+  const maximum =
+    usesOcr && !smart
+      ? PDF_OCR_MAX_PAGES
+      : options.kind === "text"
+        ? 100
+        : PDF_RENDER_LIMITS.maxExportPages;
   let ocrSession: ReturnType<typeof createOcrSession> | undefined;
   let ocrPage = 0;
   let ocrIndex = 0;
@@ -622,7 +635,14 @@ export async function convertPdf(
         };
         let pageHasText = false;
         let recognized = false;
-        const recognizePage = async () => {
+        const recognizePage = async (knownOperators?: PDFOperatorList) => {
+          // Smart conversion caps only pages that actually need recognition.
+          // Stop before allocating an eleventh raster or starting another job.
+          if (smart && ocrPages.length >= PDF_OCR_MAX_PAGES)
+            throw new PdfConversionError(
+              "ocr-page-limit",
+              "This conversion needs OCR on more than 10 pages. Choose a smaller page range; native text pages do not count toward this recognition limit.",
+            );
           ocrPage = number;
           ocrIndex = index;
           ocrTotal = selected.length;
@@ -633,7 +653,8 @@ export async function convertPdf(
             selected.length,
             Math.round((index / selected.length) * 90),
           );
-          const operators = await task.wait(page.getOperatorList());
+          const operators =
+            knownOperators ?? (await task.wait(page.getOperatorList()));
           task.assertCurrent();
           const ocrScale = getOcrRenderScale(operators, viewport, pdfjs.OPS);
           const rendered = await renderPage(
@@ -764,12 +785,37 @@ export async function convertPdf(
           const content = await task.wait(page.getTextContent());
           task.assertCurrent();
           const fonts: Record<string, PdfFontInfo> = {};
+          const visibilityFonts: Record<string, PdfVisibilityFont> = {};
           let operatorList:
             Awaited<ReturnType<PDFPageProxy["getOperatorList"]>> | undefined;
           if (options.kind === "word") {
             operatorList = await task.wait(page.getOperatorList());
             task.assertCurrent();
-            for (const name of Object.keys(content.styles)) {
+            // Fonts used only for unpainted spaces can be absent from
+            // getTextContent().styles, but still affect clip safety.
+            const fontNames = new Set(Object.keys(content.styles));
+            operatorList.fnArray.forEach((operation, operationIndex) => {
+              const args = operatorList!.argsArray[operationIndex] ?? [];
+              if (
+                operation === pdfjs.OPS.setFont &&
+                typeof args[0] === "string"
+              )
+                fontNames.add(args[0]);
+              else if (
+                operation === pdfjs.OPS.setGState &&
+                Array.isArray(args[0])
+              )
+                for (const entry of args[0]) {
+                  if (
+                    Array.isArray(entry) &&
+                    entry[0] === "Font" &&
+                    Array.isArray(entry[1]) &&
+                    typeof entry[1][0] === "string"
+                  )
+                    fontNames.add(entry[1][0]);
+                }
+            });
+            for (const name of fontNames) {
               if (!page.commonObjs.has(name)) continue;
               const raw: unknown = page.commonObjs.get(name);
               if (!raw || typeof raw !== "object") continue;
@@ -780,7 +826,20 @@ export async function convertPdf(
                 black?: unknown;
                 cssFontInfo?: { fontFamily?: unknown };
                 systemFontInfo?: { baseFontName?: unknown };
+                isType3Font?: unknown;
+                missingFile?: unknown;
+                isInvalidPDFjsFont?: unknown;
               };
+              if (
+                typeof font.isType3Font === "boolean" &&
+                typeof font.missingFile === "boolean" &&
+                typeof font.isInvalidPDFjsFont === "boolean"
+              )
+                visibilityFonts[name] = {
+                  isType3Font: font.isType3Font,
+                  missingFile: font.missingFile,
+                  isInvalidPDFjsFont: font.isInvalidPDFjsFont,
+                };
               const family =
                 font.name ??
                 font.cssFontInfo?.fontFamily ??
@@ -809,13 +868,17 @@ export async function convertPdf(
             await recognizePage();
           }
           if (options.kind === "word") {
-            // Preserve the full page when Word text boxes cannot retain its
-            // rendering mode, geometry, or reliably matched text colors.
-            const fallback =
-              Object.values(content.styles).some((style) => style.vertical) ||
-              hasUnsupportedTextGeometry(content) ||
+            // Visibility constraints can make extracted characters differ from
+            // what is actually painted. Never reuse those strings for OCR pages.
+            const visibilityRisk =
               hasUnsupportedCompositing(operatorList, pdfjs.OPS.setGState) ||
-              hasUnsupportedTextVisibility(operatorList, pdfjs.OPS, viewport) ||
+              hasUnsupportedTextVisibility(
+                operatorList,
+                pdfjs.OPS,
+                viewport,
+                smart ? converted.items : undefined,
+                visibilityFonts,
+              ) ||
               Boolean(
                 operatorList &&
                 hasTextOcclusionRisk(
@@ -825,9 +888,6 @@ export async function convertPdf(
                   converted.items,
                 ),
               ) ||
-              converted.items.some(
-                (item) => item.text.trim() && item.color === undefined,
-              ) ||
               Boolean(
                 operatorList?.fnArray.some((operation, operationIndex) => {
                   if (operation !== pdfjs.OPS.setTextRenderingMode)
@@ -835,36 +895,72 @@ export async function convertPdf(
                   const renderingMode = Number(
                     operatorList?.argsArray[operationIndex]?.[0],
                   );
-                  return renderingMode >= 1 && renderingMode <= 7;
+                  // Stroke-only text uses its stroke color, while recovered
+                  // Word runs carry fill colors. Recognize visible pixels so
+                  // a white outline cannot become black editable text.
+                  return (
+                    renderingMode === 1 ||
+                    (renderingMode >= (smart ? 3 : 1) && renderingMode <= 7)
+                  );
                 }),
               );
-            if (fallback) {
-              converted.items = [];
-              layoutFallback.push(number);
-            }
-            const filter: OperationsFilter | undefined =
-              hasText && !fallback
-                ? (operationIndex, operatorList) =>
-                    !textOperations.has(operatorList.fnArray[operationIndex])
-                : undefined;
-            if (mode !== "reflow" || fallback || !hasText) {
-              const { blob } = await renderPage(
-                page,
-                task,
-                "png",
-                scale,
-                budget,
-                filter,
-              );
-              task.assertCurrent();
-              const bytes = new Uint8Array(await task.wait(blob.arrayBuffer()));
-              task.assertCurrent();
-              converted.image = {
-                bytes,
-                width: viewport.width,
-                height: viewport.height,
-                type: "png",
-              };
+            if (smart) {
+              // Reflow can retain native characters even when exact colors or
+              // text-box geometry cannot be recovered. Only visibility risks
+              // and missing text require recognition of the visible page.
+              if (!hasText || visibilityRisk) {
+                converted.items = [];
+                await recognizePage(operatorList);
+              }
+              if (operatorList)
+                converted.pictures = await extractPdfPictures(
+                  page,
+                  operatorList,
+                  viewport,
+                  task,
+                  budget,
+                  converted.items,
+                );
+            } else {
+              // Legacy positioned modes prioritize page appearance and retain
+              // a raster when their text boxes cannot reproduce the layout.
+              const fallback =
+                visibilityRisk ||
+                Object.values(content.styles).some((style) => style.vertical) ||
+                hasUnsupportedTextGeometry(content) ||
+                converted.items.some(
+                  (item) => item.text.trim() && item.color === undefined,
+                );
+              if (fallback) {
+                converted.items = [];
+                layoutFallback.push(number);
+              }
+              const filter: OperationsFilter | undefined =
+                hasText && !fallback
+                  ? (operationIndex, operatorList) =>
+                      !textOperations.has(operatorList.fnArray[operationIndex])
+                  : undefined;
+              if (mode !== "reflow" || fallback || !hasText) {
+                const { blob } = await renderPage(
+                  page,
+                  task,
+                  "png",
+                  scale,
+                  budget,
+                  filter,
+                );
+                task.assertCurrent();
+                const bytes = new Uint8Array(
+                  await task.wait(blob.arrayBuffer()),
+                );
+                task.assertCurrent();
+                converted.image = {
+                  bytes,
+                  width: viewport.width,
+                  height: viewport.height,
+                  type: "png",
+                };
+              }
             }
           }
         }
@@ -896,7 +992,8 @@ export async function convertPdf(
         options.kind === "word" &&
         (mode === "ocr-layout" || mode === "reflow")
       ) &&
-      noText.length + ocrEmpty.length === selected.length
+      noText.length + ocrEmpty.length === selected.length &&
+      !(smart && pages.some((page) => page.pictures?.length))
     ) {
       throw new PdfConversionError(
         "no-text",
@@ -906,9 +1003,10 @@ export async function convertPdf(
       );
     }
     if (options.kind === "word") {
-      const documentMode: WordMode =
-        mode === "appearance" ||
-        pages.every((page) => !page.items.some((item) => item.text.trim()))
+      const documentMode: WordMode = smart
+        ? "reflow"
+        : mode === "appearance" ||
+            pages.every((page) => !page.items.some((item) => item.text.trim()))
           ? "appearance"
           : mode === "reflow"
             ? "reflow"
@@ -940,13 +1038,18 @@ export async function convertPdf(
     if (noText.length) warnings.push({ code: "partial-text", pages: noText });
     if (layoutFallback.length)
       warnings.push({ code: "layout-fallback", pages: layoutFallback });
-    if (options.kind === "word" && mode === "reflow") {
+    if (options.kind === "word" && (mode === "reflow" || smart)) {
       const flowingPages = pages
         .filter((page) => page.items.length)
         .map((page) => page.number);
       if (flowingPages.length)
         warnings.push({ code: "reflow-layout", pages: flowingPages });
     }
+    if (smart && ocrPages.length)
+      warnings.push({
+        code: "smart-ocr",
+        pages: ocrPages.map((page) => page.number),
+      });
     if (
       options.kind === "word" &&
       (mode === "ocr" || mode === "ocr-layout") &&

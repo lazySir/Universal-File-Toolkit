@@ -28,8 +28,8 @@ export const tools: ToolDefinition[] = [
     icon: "FileText",
     title: { zh: "PDF 转 Word（DOCX）", en: "PDF to Word (DOCX)" },
     description: {
-      zh: "保留页面排版，支持扫描 PDF 的图形保留与文字识别。",
-      en: "Keep page layout, with OCR options for scanned graphics and editable text.",
+      zh: "转换为可编辑正文与插图，扫描页按需识别文字。",
+      en: "Convert to editable paragraphs and pictures, with recognition when needed.",
     },
     component: pdfComponent,
     formats: ["PDF", "DOCX"],

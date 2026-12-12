@@ -33,6 +33,34 @@ describe("PDF text and graphics painting order", () => {
     ).toBe(true);
   });
 
+  it("does not mistake a table divider through an extracted gap for covered letters", () => {
+    const left = { ...text, text: "Project", x: 30, width: 50 };
+    const gap = { ...text, text: " ", x: 80, width: 100 };
+    const right = { ...text, text: "Count", x: 180, width: 45 };
+    expect(
+      risk(
+        [OPS.showText, OPS.showText, OPS.constructPath],
+        [
+          [[{ unicode: "Project" }]],
+          [[{ unicode: "Count" }]],
+          fill([149.75, 90, 150.25, 120]),
+        ],
+        [left, gap, right],
+      ),
+    ).toBe(false);
+    expect(
+      risk(
+        [OPS.showText, OPS.showText, OPS.constructPath],
+        [
+          [[{ unicode: "Project" }]],
+          [[{ unicode: "Count" }]],
+          fill([29, 90, 81, 120]),
+        ],
+        [left, gap, right],
+      ),
+    ).toBe(true);
+  });
+
   it("allows disjoint graphics and trailing nonpainting state operations", () => {
     expect(
       risk(
@@ -137,13 +165,44 @@ describe("PDF text and graphics painting order", () => {
     ).toBe(true);
   });
 
-  it("allows unfilled table outlines and clip-only path construction", () => {
+  it.each([OPS.stroke, OPS.closeStroke])(
+    "detects a later thick stroke (%s) even when its path bounds have zero height",
+    (operation) => {
+      const path = [
+        operation,
+        [new Float32Array([0, 20, 107, 0, 20, 107, 1, 210, 107])],
+        new Float32Array([20, 107, 210, 107]),
+      ];
+      expect(
+        risk(
+          [OPS.showText, OPS.setLineWidth, OPS.constructPath],
+          [glyphs, [32], path],
+        ),
+      ).toBe(true);
+      expect(
+        risk(
+          [OPS.setLineWidth, OPS.constructPath, OPS.showText],
+          [[32], path, glyphs],
+        ),
+      ).toBe(false);
+    },
+  );
+
+  it.each([OPS.stroke, OPS.closeStroke])(
+    "retains uncertainty for a standalone later stroke (%s)",
+    (operation) => {
+      expect(risk([OPS.showText, operation], [glyphs, []])).toBe(true);
+      expect(risk([operation, OPS.showText], [[], glyphs])).toBe(false);
+    },
+  );
+
+  it("allows table outlines painted before text and later clip-only paths", () => {
     expect(
       risk(
-        [OPS.showText, OPS.constructPath, OPS.constructPath],
+        [OPS.constructPath, OPS.showText, OPS.constructPath],
         [
-          glyphs,
           [OPS.stroke, [], new Float32Array([25, 90, 140, 120])],
+          glyphs,
           [OPS.endPath, [], new Float32Array([0, 0, 300, 200])],
         ],
       ),

@@ -84,7 +84,8 @@ const labels = computed(() =>
         pdfWord: "PDF to Word (DOCX)",
         pdfText: "PDF to text",
         wordMode: "Word conversion mode",
-        wordEditable: "Keep layout · editable text",
+        wordSmart: "Editable paragraphs and pictures (recommended)",
+        wordEditable: "Keep layout · positioned text boxes",
         wordReflow: "Easy editing · paragraphs and basic tables",
         wordAppearance: "Keep appearance · page images",
         wordOcrLayout: "OCR · keep graphics (scans)",
@@ -105,6 +106,12 @@ const labels = computed(() =>
         ocrConfidenceHint:
           "These scores describe the recognition model's confidence, not the percentage of correct text. Check every page against the original.",
         recognizing: "Recognizing page",
+        smartHint:
+          "Converts text into editable Word paragraphs and basic tables, with separable pictures inserted inline. Uses PDF text when possible and recognizes visible text on scans or complex pages when needed. Drawings and pictures inside scans may be omitted; layout and page count may change.",
+        smartRangesHint:
+          "Optional: 1-3, 5. Leave blank for all pages. Up to 50 pages; at most 10 pages that need recognition per conversion.",
+        smartOcrLocalHint:
+          "Text recognition runs on this device only when needed. Choose the language for scans and complex pages. Up to 10 recognized pages per conversion; ordinary text pages do not count toward this limit.",
         editableHint:
           "Positions text boxes over the original graphics to preserve page layout, columns and table borders. Fonts may substitute; tables are not editable Word tables. For scanned text, choose OCR.",
         reflowHint:
@@ -177,7 +184,8 @@ const labels = computed(() =>
         pdfWord: "PDF 转 Word（DOCX）",
         pdfText: "PDF 转文本",
         wordMode: "Word 转换方式",
-        wordEditable: "保留排版 · 文字可编辑",
+        wordSmart: "可编辑正文与插图（推荐）",
+        wordEditable: "保留排版 · 定位文字框",
         wordReflow: "便于编辑 · 正文与基础表格",
         wordAppearance: "保留外观 · 整页图片",
         wordOcrLayout: "OCR 保留图形（扫描件）",
@@ -198,6 +206,12 @@ const labels = computed(() =>
         ocrConfidenceHint:
           "分数表示识别模型的置信程度，不代表文字正确的百分比，请逐页对照原文校对。",
         recognizing: "正在识别页面",
+        smartHint:
+          "将文字转换为可直接修改的 Word 正文与基础表格，可单独提取的插图插入正文。优先使用 PDF 原文；扫描页和复杂页面按需识别可见文字。绘图及扫描图内的插图可能省略，版式和页数可能改变。",
+        smartRangesHint:
+          "可选，例如 1-3, 5。留空转换全部页面。每次最多 50 页，其中需要识别文字的页面最多 10 页。",
+        smartOcrLocalHint:
+          "仅在需要时在本机识别文字，文件内容不会上传。此处选择扫描页和复杂页面的识别语言；每次最多识别 10 页，普通文字页不占用识别页数。",
         editableHint:
           "按原位置放置可编辑文本框，保留图片、分栏位置和表格边框。缺少的字体会被替换；表格不会转换成可编辑的 Word 表格。扫描文字可选择 OCR 识别。",
         reflowHint:
@@ -271,7 +285,7 @@ const outputs = ref<OutputFile[]>([]);
 const ranges = ref("");
 const order = ref("");
 const angle = ref(90);
-const wordMode = ref<PdfWordMode>("editable");
+const wordMode = ref<PdfWordMode>("smart");
 const useOcr = ref(initialPdfOcrEnabled(props.tool));
 const ocrLanguage = ref<OcrLanguage>("chi_sim+eng");
 const imageType = ref<"png" | "jpeg">("png");
@@ -308,7 +322,7 @@ const isConversion = computed(() =>
 const ocrEnabled = computed(
   () =>
     (mode.value === "pdf-to-word" &&
-      (wordMode.value === "ocr-layout" || wordMode.value === "ocr")) ||
+      ["smart", "ocr-layout", "ocr"].includes(wordMode.value)) ||
     (mode.value === "pdf-to-text" && useOcr.value),
 );
 const warningMessages = computed(() =>
@@ -322,6 +336,22 @@ const warningMessages = computed(() =>
     )
     .map((warning) => {
       const pages = warning.pages.join(", ");
+      if (warning.code === "smart-ocr")
+        return isEnglish.value
+          ? "Visible text on pages " +
+              pages +
+              " was recognized and rebuilt as editable paragraphs. Check the recognized text, especially names and numbers."
+          : "第 " +
+              pages +
+              " 页已按可见内容识别并重建为可编辑正文，请校对识别结果，尤其是姓名和数字。";
+      if (warning.code === "reflow-layout" && wordMode.value === "smart")
+        return isEnglish.value
+          ? "Pages " +
+              pages +
+              " contain editable paragraphs and basic tables. Separable pictures are inserted inline. Layout, line breaks and page count may change; complex tables and drawings may need adjustment."
+          : "第 " +
+              pages +
+              " 页已转换为可编辑正文与基础表格，可提取的插图单独插入。版式、换行和页数可能改变，复杂表格与图形仍可能需要调整。";
       if (warning.code === "reflow-layout")
         return isEnglish.value
           ? "Pages " +
@@ -430,7 +460,7 @@ watch(
     cancelWork();
     setMode(initialPdfMode(value));
     useOcr.value = initialPdfOcrEnabled(value);
-    wordMode.value = "editable";
+    wordMode.value = "smart";
     ocrLanguage.value = "chi_sim+eng";
     resetResult();
     ranges.value = "";
@@ -485,7 +515,7 @@ function setMode(next: Mode) {
   ranges.value = "";
   order.value = "";
   useOcr.value = false;
-  wordMode.value = "editable";
+  wordMode.value = "smart";
 }
 
 async function addFiles(list: FileList | File[]) {
@@ -778,6 +808,11 @@ function pdfErrorMessage(reason: unknown) {
     return isEnglish.value
       ? "No text layer was found. For scanned PDFs, choose OCR to recognize editable text, or Keep appearance to preserve the page in Word."
       : "未找到文字层。扫描版 PDF 可选择 OCR 识别文字；需要保留原页面时，可选择「保留外观」导出 Word。";
+  if (code === "ocr-page-limit")
+    if (mode.value === "pdf-to-word" && wordMode.value === "smart")
+      return isEnglish.value
+        ? "More than 10 pages need text recognition. Choose a smaller page range and convert in batches. Ordinary text pages can be converted up to 50 pages at a time."
+        : "需要识别文字的页面超过 10 页，请缩小页码范围分批转换。普通文字页每次最多可转换 50 页。";
   if (code === "ocr-page-limit")
     return isEnglish.value
       ? "With OCR enabled, select no more than 10 pages per conversion, including pages with an existing text layer. Use page ranges to convert in batches."
@@ -1078,9 +1113,11 @@ onBeforeUnmount(() => {
           <p class="field-hint">
             {{
               isConversion
-                ? ocrEnabled
-                  ? labels.ocrRangesHint
-                  : labels.conversionRangesHint
+                ? mode === "pdf-to-word" && wordMode === "smart"
+                  ? labels.smartRangesHint
+                  : ocrEnabled
+                    ? labels.ocrRangesHint
+                    : labels.conversionRangesHint
                 : mode === "rotate"
                   ? labels.rotateRangeHint
                   : labels.rangesHint
@@ -1098,6 +1135,7 @@ onBeforeUnmount(() => {
             :disabled="busy"
             @change="resetResult"
           >
+            <option value="smart">{{ labels.wordSmart }}</option>
             <option value="editable">{{ labels.wordEditable }}</option>
             <option value="reflow">{{ labels.wordReflow }}</option>
             <option value="appearance">{{ labels.wordAppearance }}</option>
@@ -1106,15 +1144,17 @@ onBeforeUnmount(() => {
           </select>
           <p class="field-hint">
             {{
-              wordMode === "editable"
-                ? labels.editableHint
-                : wordMode === "reflow"
-                  ? labels.reflowHint
-                  : wordMode === "ocr-layout"
-                    ? labels.ocrLayoutHint
-                    : wordMode === "ocr"
-                      ? labels.ocrHint
-                      : labels.appearanceHint
+              wordMode === "smart"
+                ? labels.smartHint
+                : wordMode === "editable"
+                  ? labels.editableHint
+                  : wordMode === "reflow"
+                    ? labels.reflowHint
+                    : wordMode === "ocr-layout"
+                      ? labels.ocrLayoutHint
+                      : wordMode === "ocr"
+                        ? labels.ocrHint
+                        : labels.appearanceHint
             }}
           </p>
         </div>
@@ -1145,7 +1185,13 @@ onBeforeUnmount(() => {
             <option value="chi_sim+eng">{{ labels.ocrChineseEnglish }}</option>
             <option value="eng">{{ labels.ocrEnglish }}</option>
           </select>
-          <p class="field-hint">{{ labels.ocrLocalHint }}</p>
+          <p class="field-hint">
+            {{
+              wordMode === "smart" && mode === "pdf-to-word"
+                ? labels.smartOcrLocalHint
+                : labels.ocrLocalHint
+            }}
+          </p>
           <p class="field-hint">{{ labels.ocrProofread }}</p>
         </div>
         <div v-if="mode === 'pdf-to-images'" class="options">

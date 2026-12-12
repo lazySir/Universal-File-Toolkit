@@ -147,4 +147,15 @@ function pdfAssets(): Plugin {
 export default defineConfig({
   plugins: [vue(), pdfAssets(), ocrAssets()],
   worker: { format: "es" },
+  server: {
+    watch: {
+      // Downloads and Word's locked temporary files are validation artifacts.
+      ignored: [
+        "**/test-results/**",
+        "**/test-results-*/**",
+        "**/playwright-report/**",
+        "**/*.local/**",
+      ],
+    },
+  },
 });

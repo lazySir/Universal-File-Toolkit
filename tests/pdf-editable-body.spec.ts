@@ -1,0 +1,562 @@
+import { expect, test, type Browser, type Page } from "@playwright/test";
+import {
+  PDFDocument,
+  PDFName,
+  PDFOperator,
+  PDFOperatorNames,
+  PDFString,
+  StandardFonts,
+  clipEvenOdd,
+  endMarkedContent,
+  endPath,
+  popGraphicsState,
+  pushGraphicsState,
+  rectangle,
+  rgb,
+  setStrokingRgbColor,
+  setTextRenderingMode,
+  TextRenderingMode,
+} from "pdf-lib";
+import { readFile, writeFile } from "node:fs/promises";
+import { strFromU8, unzipSync } from "fflate";
+
+const WORD_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+
+async function convertDefault(
+  page: Page,
+  source: Uint8Array,
+  name: string,
+  language?: "eng" | "chi_sim+eng",
+) {
+  await page.goto("/tools/pdf-to-word");
+  if (language) await page.locator("#pdf-ocr-language").selectOption(language);
+  await page.locator('input[type="file"]').setInputFiles({
+    name,
+    mimeType: "application/pdf",
+    buffer: Buffer.from(source),
+  });
+  await expect(page.locator(".file-name").first()).toHaveText(name);
+  await page.locator(".action-row .primary-button").click();
+  await expect(
+    page.locator(".output-row").or(page.locator(".error-banner")),
+  ).toHaveCount(1, {
+    timeout: 100_000,
+  });
+  const error = page.locator(".error-banner");
+  if (await error.count()) throw new Error(await error.innerText());
+  const pending = page.waitForEvent("download");
+  await page.locator(".download-button").click();
+  const download = await pending;
+  const path = await download.path();
+  if (!path) throw new Error("No Word download path");
+  const output = await readFile(path);
+  await writeFile(test.info().outputPath("source.pdf"), source);
+  await writeFile(test.info().outputPath(download.suggestedFilename()), output);
+  const archive = unzipSync(output);
+  const xml = strFromU8(archive["word/document.xml"]);
+  await writeFile(test.info().outputPath("document.xml"), xml);
+  const structure = await page.evaluate(
+    ({ xml, ns }) => {
+      const doc = new DOMParser().parseFromString(xml, "application/xml");
+      const body = doc.getElementsByTagNameNS(ns, "body")[0];
+      const text = (element: Element) =>
+        [...element.getElementsByTagNameNS(ns, "t")]
+          .map((run) => run.textContent)
+          .join("");
+      const paragraphs = [...body.children]
+        .filter(
+          (element) => element.namespaceURI === ns && element.localName === "p",
+        )
+        .map(text)
+        .filter(Boolean);
+      const cells = [...doc.getElementsByTagNameNS(ns, "tc")].map(text);
+      const textboxes = doc.getElementsByTagNameNS(ns, "txbxContent").length;
+      return {
+        malformed: doc.getElementsByTagName("parsererror").length > 0,
+        paragraphs,
+        cells,
+        text: [...paragraphs, ...cells].join("\n"),
+        textboxes,
+        tables: doc.getElementsByTagNameNS(ns, "tbl").length,
+        rows: doc.getElementsByTagNameNS(ns, "tr").length,
+        inlineImages: doc.getElementsByTagNameNS(
+          "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+          "inline",
+        ).length,
+        anchoredImages: doc.getElementsByTagNameNS(
+          "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing",
+          "anchor",
+        ).length,
+      };
+    },
+    { xml, ns: WORD_NS },
+  );
+  await writeFile(
+    test.info().outputPath("body-structure.json"),
+    JSON.stringify(structure, null, 2),
+  );
+  expect(structure.malformed).toBe(false);
+  expect(structure.textboxes).toBe(0);
+  expect(xml).not.toContain("<v:textbox");
+  expect(xml).not.toContain("<v:imagedata");
+  await expect(page.locator("#pdf-word-mode")).toHaveValue("smart");
+  return { archive, xml, structure };
+}
+
+function media(archive: Record<string, Uint8Array>) {
+  return Object.keys(archive).filter((name) => name.startsWith("word/media/"));
+}
+
+test("default Word preserves native body, table and illustration from a real Word PDF", async ({
+  page,
+}) => {
+  const source = await readFile(
+    new URL("./fixtures/word-generated-report.pdf", import.meta.url),
+  );
+  const { archive, structure } = await convertDefault(
+    page,
+    source,
+    "word-generated-report.pdf",
+  );
+  expect(structure.paragraphs).toContain("文件处理工具项目进展报告");
+  expect(structure.text).toContain(
+    "原文可以选中复制，因此转换时应优先使用已有文字，避免不必要的识别误差。",
+  );
+  expect(structure.paragraphs).toContain(
+    "A converted document must contain real paragraphs. This report checks text copied from a PDF exported by Microsoft Word, rather than text created only by a PDF test library. Readers should be able to replace a word in this paragraph and save the change.",
+  );
+  expect(structure.text.match(/48291/g)).toHaveLength(1);
+  expect(structure.tables).toBe(1);
+  expect(structure.rows).toBe(4);
+  expect(structure.cells).toEqual([
+    "项目",
+    "数量",
+    "金额",
+    "文档转换",
+    "12",
+    "480.00",
+    "图片处理",
+    "8",
+    "160.00",
+    "合计",
+    "20",
+    "640.00",
+  ]);
+  expect(structure.inlineImages).toBe(1);
+  expect(structure.anchoredImages).toBe(0);
+  expect(media(archive)).toHaveLength(1);
+  expect(media(archive).some((name) => /page-\d/.test(name))).toBe(false);
+  await expect(page.locator(".ocr-score-list li")).toHaveCount(0);
+});
+
+async function extractedPageText(page: Page, source: Uint8Array) {
+  return page.evaluate(
+    async (bytes) => {
+      const loader = "/src/lib/pdfjs-loader.ts";
+      const { pdfjsApi, pdfDocumentOptions } = await import(loader);
+      const api = await pdfjsApi();
+      const loading = api.getDocument(
+        pdfDocumentOptions(new Uint8Array(bytes).buffer),
+      );
+      try {
+        const pdf = await loading.promise;
+        const result: string[] = [];
+        for (let number = 1; number <= pdf.numPages; number++) {
+          const sourcePage = await pdf.getPage(number);
+          const content = await sourcePage.getTextContent();
+          result.push(
+            content.items
+              .map((item: { str?: string }) => item.str ?? "")
+              .join(""),
+          );
+          sourcePage.cleanup();
+        }
+        return result;
+      } finally {
+        await loading.destroy();
+      }
+    },
+    [...source],
+  );
+}
+
+async function scannedTextPdf(browser: Browser, chinese = false) {
+  const source = await browser.newPage({
+    viewport: { width: 1200, height: 900 },
+    deviceScaleFactor: 1,
+  });
+  try {
+    await source.setContent(`<!doctype html><html lang="${chinese ? "zh-CN" : "en"}"><style>
+      html,body{margin:0;width:1200px;height:900px;background:white;color:#000}
+      main{position:absolute;left:100px;top:120px;font:64px/1.6 ${chinese ? 'SimSun,"Microsoft YaHei",serif' : "Arial,sans-serif"}}
+      p{margin:0 0 36px}</style><main>${chinese ? "<p>中文测试 文件转换</p><p>OCR 48291</p>" : "<p>LOCAL OCR TEST</p><p>Invoice 48291</p>"}</main></html>`);
+    await source.evaluate(() => document.fonts.ready);
+    const screenshot = await source.screenshot({ type: "png" });
+    const pdf = await PDFDocument.create();
+    const image = await pdf.embedPng(screenshot);
+    pdf
+      .addPage([600, 450])
+      .drawImage(image, { x: 0, y: 0, width: 600, height: 450 });
+    return { pdf: await pdf.save(), screenshot };
+  } finally {
+    await source.close();
+  }
+}
+
+test("default Word contains editable body paragraphs and a native numeric table", async ({
+  page,
+}) => {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const source = pdf.addPage([612, 792]);
+  source.drawText("Editable report", { x: 40, y: 740, size: 20, font });
+  source.drawText("First sentence continues", {
+    x: 40,
+    y: 700,
+    size: 12,
+    font,
+  });
+  source.drawText("on the next source line.", {
+    x: 40,
+    y: 684,
+    size: 12,
+    font,
+  });
+  for (let row = 0; row < 3; row++) {
+    source.drawText(["Product", "Apples", "Oranges"][row], {
+      x: 40,
+      y: 610 - row * 20,
+      size: 12,
+      font,
+    });
+    source.drawText(["Count", "3", "12"][row], {
+      x: 300,
+      y: 610 - row * 20,
+      size: 12,
+      font,
+    });
+  }
+  const { archive, structure } = await convertDefault(
+    page,
+    await pdf.save(),
+    "native-body.pdf",
+  );
+  expect(structure.paragraphs).toContain(
+    "First sentence continues on the next source line.",
+  );
+  expect(structure.tables).toBe(1);
+  expect(structure.rows).toBe(3);
+  expect(structure.cells).toEqual([
+    "Product",
+    "Count",
+    "Apples",
+    "3",
+    "Oranges",
+    "12",
+  ]);
+  expect(media(archive)).toEqual([]);
+});
+
+test("default Word retains Chinese body text and only the real inline illustration", async ({
+  page,
+  browser,
+}) => {
+  const source = await browser.newPage();
+  let chinese: Buffer;
+  try {
+    await source.setContent(
+      '<!doctype html><html lang="zh-CN"><style>body{font-family:SimSun,serif;font-size:12pt;line-height:16pt}h1{font-size:20pt}</style><h1>中文编辑测试</h1><p>第一行中文内容<br>第二行连续编辑</p></html>',
+    );
+    await source.evaluate(() => document.fonts.ready);
+    chinese = await source.pdf({ format: "A4" });
+  } finally {
+    await source.close();
+  }
+  await page.goto("/tools/pdf-to-word");
+  const illustration = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = 96;
+    canvas.height = 64;
+    const context = canvas.getContext("2d")!;
+    context.fillStyle = "#2060a0";
+    context.fillRect(0, 0, 96, 64);
+    context.fillStyle = "#e4aa35";
+    context.fillRect(48, 0, 48, 64);
+    return canvas.toDataURL("image/png").split(",")[1];
+  });
+  const pdf = await PDFDocument.load(chinese);
+  pdf
+    .getPage(0)
+    .drawImage(await pdf.embedPng(Buffer.from(illustration, "base64")), {
+      x: 60,
+      y: 450,
+      width: 144,
+      height: 96,
+    });
+  const { archive, structure } = await convertDefault(
+    page,
+    await pdf.save(),
+    "chinese-illustration.pdf",
+  );
+  expect(structure.paragraphs).toContain("中文编辑测试");
+  expect(structure.text.replace(/\s+/g, "")).toContain(
+    "第一行中文内容第二行连续编辑",
+  );
+  expect(media(archive)).toHaveLength(1);
+  expect(structure.inlineImages).toBe(1);
+  expect(structure.anchoredImages).toBe(0);
+  const image = await page.evaluate(
+    async (bytes) => {
+      const bitmap = await createImageBitmap(
+        new Blob([new Uint8Array(bytes)], { type: "image/png" }),
+      );
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext("2d")!;
+      context.drawImage(bitmap, 0, 0);
+      const sample = (fraction: number) => [
+        ...context.getImageData(
+          Math.floor(bitmap.width * fraction),
+          Math.floor(bitmap.height / 2),
+          1,
+          1,
+        ).data,
+      ];
+      const result = {
+        width: bitmap.width,
+        height: bitmap.height,
+        left: sample(0.25),
+        right: sample(0.75),
+      };
+      bitmap.close();
+      return result;
+    },
+    [...archive[media(archive)[0]]],
+  );
+  expect(image.width / image.height).toBeCloseTo(1.5, 1);
+  expect(image.width).toBeLessThanOrEqual(300);
+  expect(image.height).toBeLessThanOrEqual(200);
+  expect(image.left).toEqual([32, 96, 160, 255]);
+  expect(image.right).toEqual([228, 170, 53, 255]);
+});
+
+test("default Word recognizes a real English scan as body paragraphs without a page image", async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const fixture = await scannedTextPdf(browser);
+  await writeFile(
+    test.info().outputPath("source-scan.png"),
+    fixture.screenshot,
+  );
+  await page.goto("/tools/pdf-to-word");
+  expect(await extractedPageText(page, fixture.pdf)).toEqual([""]);
+  const { archive, structure } = await convertDefault(
+    page,
+    fixture.pdf,
+    "english-scan-body.pdf",
+    "eng",
+  );
+  expect(structure.paragraphs.join(" ")).toContain("LOCAL OCR TEST");
+  expect(structure.text).toContain("Invoice 48291");
+  expect(structure.text.match(/48291/g)).toHaveLength(1);
+  expect(media(archive)).toEqual([]);
+  expect(structure.inlineImages).toBe(0);
+  await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+});
+
+test("default Word recovers visible body text from complex clips and hidden layers without secrets", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const clipped = pdf.addPage([600, 450]);
+  clipped.pushOperators(
+    pushGraphicsState(),
+    rectangle(0, 0, 600, 450),
+    rectangle(20, 40, 560, 130),
+    clipEvenOdd(),
+    endPath(),
+  );
+  clipped.drawText("VISIBLE REPORT", { x: 50, y: 330, font, size: 32 });
+  clipped.drawText("Invoice 48291", { x: 50, y: 270, font, size: 32 });
+  clipped.drawText("CLIPPED-PRIVATE-SECRET", { x: 40, y: 100, font, size: 28 });
+  clipped.pushOperators(popGraphicsState());
+  const group = pdf.context.register(
+    pdf.context.obj({ Type: "OCG", Name: PDFString.of("Private layer") }),
+  );
+  pdf.catalog.set(
+    PDFName.of("OCProperties"),
+    pdf.context.obj({ OCGs: [group], D: { BaseState: "ON", OFF: [group] } }),
+  );
+  const layered = pdf.addPage([600, 450]);
+  layered.drawText("VISIBLE LAYER", { x: 50, y: 330, font, size: 32 });
+  layered.drawText("Invoice 17093", { x: 50, y: 270, font, size: 32 });
+  layered.node
+    .Resources()!
+    .set(PDFName.of("Properties"), pdf.context.obj({ Private: group }));
+  layered.pushOperators(
+    PDFOperator.of(PDFOperatorNames.BeginMarkedContentSequence, [
+      PDFName.of("OC"),
+      PDFName.of("Private"),
+    ]),
+  );
+  layered.drawText("HIDDEN-PRIVATE-SECRET", { x: 40, y: 100, font, size: 28 });
+  layered.pushOperators(endMarkedContent());
+  const bytes = await pdf.save();
+  await page.goto("/tools/pdf-to-word");
+  const sourceText = await extractedPageText(page, bytes);
+  expect(sourceText[0]).toContain("CLIPPED-PRIVATE-SECRET");
+  expect(sourceText[1]).toContain("HIDDEN-PRIVATE-SECRET");
+  const { archive, structure, xml } = await convertDefault(
+    page,
+    bytes,
+    "visible-body.pdf",
+    "eng",
+  );
+  expect(structure.text).toContain("VISIBLE REPORT");
+  expect(structure.text).toContain("VISIBLE LAYER");
+  expect(structure.text).toContain("48291");
+  expect(structure.text).toContain("17093");
+  expect(xml.includes("PRIVATE")).toBe(false);
+  expect(xml.includes("SECRET")).toBe(false);
+  expect(media(archive)).toEqual([]);
+  await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+  await expect(page.locator(".ocr-confidence")).toContainText("第 2 页");
+});
+
+test("default Word keeps invisible white stroke-only text out of editable body", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const source = pdf.addPage([600, 450]);
+  source.drawText("VISIBLE REPORT", { x: 50, y: 330, font, size: 32 });
+  source.drawText("Invoice 48291", { x: 50, y: 270, font, size: 32 });
+  source.pushOperators(
+    pushGraphicsState(),
+    setStrokingRgbColor(1, 1, 1),
+    setTextRenderingMode(TextRenderingMode.Outline),
+  );
+  source.drawText("PRIVATE-STROKE-SECRET", {
+    x: 40,
+    y: 100,
+    font,
+    size: 28,
+  });
+  source.pushOperators(popGraphicsState());
+  const bytes = await pdf.save();
+  await page.goto("/tools/pdf-to-word");
+  expect((await extractedPageText(page, bytes))[0]).toContain(
+    "PRIVATE-STROKE-SECRET",
+  );
+  const { archive, structure, xml } = await convertDefault(
+    page,
+    bytes,
+    "white-stroke-body.pdf",
+    "eng",
+  );
+  expect(structure.text).toContain("VISIBLE REPORT");
+  expect(structure.text).toContain("48291");
+  expect(xml).not.toContain("PRIVATE");
+  expect(xml).not.toContain("SECRET");
+  expect(media(archive)).toEqual([]);
+  await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+});
+
+test("default Word recognizes visible body when a later black stroke hides a secret", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const source = pdf.addPage([600, 450]);
+  source.drawText("VISIBLE REPORT", { x: 50, y: 330, font, size: 32 });
+  source.drawText("Invoice 48291", { x: 50, y: 270, font, size: 32 });
+  source.drawText("PRIVATE-STROKE-SECRET", {
+    x: 50,
+    y: 100,
+    font,
+    size: 32,
+  });
+  // The later opaque stroke fully covers the extracted secret glyphs.
+  source.drawLine({
+    start: { x: 42, y: 112 },
+    end: { x: 500, y: 112 },
+    thickness: 64,
+    color: rgb(0, 0, 0),
+  });
+  const bytes = await pdf.save();
+  await page.goto("/tools/pdf-to-word");
+  expect((await extractedPageText(page, bytes))[0]).toContain(
+    "PRIVATE-STROKE-SECRET",
+  );
+  const { archive, structure, xml } = await convertDefault(
+    page,
+    bytes,
+    "black-stroke-body.pdf",
+    "eng",
+  );
+  expect(structure.text).toContain("VISIBLE REPORT");
+  expect(structure.text).toContain("48291");
+  expect(xml).not.toContain("PRIVATE");
+  expect(xml).not.toContain("SECRET");
+  expect(media(archive)).toEqual([]);
+  await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+});
+
+test("default mixed document preserves native text once and recognizes only its scan", async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const fixture = await scannedTextPdf(browser);
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  pdf
+    .addPage([600, 450])
+    .drawText("NATIVE PAGE EXACT 1709", { x: 40, y: 350, font, size: 20 });
+  const scan = await PDFDocument.load(fixture.pdf);
+  pdf.addPage((await pdf.copyPages(scan, [0]))[0]);
+  const { archive, structure } = await convertDefault(
+    page,
+    await pdf.save(),
+    "mixed-editable-body.pdf",
+    "eng",
+  );
+  expect(structure.text.match(/NATIVE PAGE EXACT 1709/g)).toHaveLength(1);
+  expect(structure.text.match(/LOCAL OCR TEST/g)).toHaveLength(1);
+  expect(structure.text.match(/Invoice 48291/g)).toHaveLength(1);
+  expect(media(archive)).toEqual([]);
+  const confidence = page.locator(".ocr-score-list li");
+  await expect(confidence).toHaveCount(1);
+  await expect(confidence).toContainText("第 2 页");
+});
+
+test("default Word recognizes a clean Chinese scan as editable body text", async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(120_000);
+  const fixture = await scannedTextPdf(browser, true);
+  await writeFile(
+    test.info().outputPath("source-scan.png"),
+    fixture.screenshot,
+  );
+  const { archive, structure } = await convertDefault(
+    page,
+    fixture.pdf,
+    "chinese-scan-body.pdf",
+    "chi_sim+eng",
+  );
+  const text = structure.text.replace(/\s+/g, "");
+  expect(text).toContain("中文测试文件转换");
+  expect(text).toContain("OCR48291");
+  expect(text.match(/OCR48291/g)).toHaveLength(1);
+  expect(media(archive)).toEqual([]);
+  await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+});

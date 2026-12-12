@@ -386,6 +386,7 @@ test("editable Word retains text coordinates, color, graphics and mixed page siz
   const failures: string[] = [];
   page.on("pageerror", (error) => failures.push(error.message));
   await page.goto("/tools/pdf-to-word");
+  await page.locator("#pdf-word-mode").selectOption("editable");
   await choose(page, await samplePdf());
   await page.locator(".action-row .primary-button").click();
   const output = await resultBytes(page);
@@ -428,6 +429,7 @@ test("scans explain OCR and can be exported as page images in Word", async ({
   page,
 }) => {
   await page.goto("/tools/pdf-to-word");
+  await page.locator("#pdf-word-mode").selectOption("editable");
   await choose(page, await samplePdf(true));
   await page.locator(".action-row .primary-button").click();
   await expect(page.locator(".error-banner")).toContainText("OCR");
@@ -451,6 +453,7 @@ test("editable Word protects diagonal, translucent and hidden OCR pages as image
   page,
 }) => {
   await page.goto("/tools/pdf-to-word");
+  await page.locator("#pdf-word-mode").selectOption("editable");
   await choose(page, await specialTextPdf(), "special-text.pdf");
   await page.locator(".action-row .primary-button").click();
   const output = await resultBytes(page);
@@ -531,6 +534,7 @@ test("editable Word follows staggered columns while retaining each text box posi
 }) => {
   const fixture = await staggeredColumnPdf();
   await page.goto("/tools/pdf-to-word");
+  await page.locator("#pdf-word-mode").selectOption("editable");
   await choose(page, fixture.pdf, "staggered-columns.pdf");
   await page.locator(".action-row .primary-button").click();
   const output = await resultBytes(page);
@@ -603,6 +607,7 @@ test("Chinese embedded fonts survive PDF to editable Word and the mobile layout 
   await source.close();
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto("/tools/pdf-to-word");
+  await page.locator("#pdf-word-mode").selectOption("editable");
   await choose(page, pdf, "中文样例.pdf");
   await page.locator(".action-row .primary-button").click();
   const output = await resultBytes(page);
