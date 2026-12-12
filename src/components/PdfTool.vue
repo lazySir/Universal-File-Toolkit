@@ -284,6 +284,7 @@ function setMode(next: Mode) {
   ranges.value = "";
   order.value = "";
   if (next === "preview" && activePdf.value) void renderPreview();
+  if (next === "reorder" && activePdf.value) void refreshPageOrder();
 }
 
 async function addFiles(list: FileList | File[]) {
