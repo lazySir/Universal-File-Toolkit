@@ -6,6 +6,8 @@ import type {
 } from "pdfjs-dist/types/src/display/api";
 import { unzipSync, strFromU8 } from "fflate";
 import { createPdfTaskManager } from "./pdf-runtime";
+import { OcrError } from "./ocr";
+import * as pictures from "./pdf-pictures";
 import {
   convertPdf,
   extractPdfText,
@@ -284,6 +286,7 @@ function scanLayoutFixture(complex = false, holdBackgroundEncoding = false) {
     source,
     session,
     original,
+    paint,
     canvases,
     width,
     height,
@@ -409,6 +412,215 @@ describe("PDF OCR with retained graphics", () => {
     expect(source.destroy).toHaveBeenCalledTimes(1);
     expect(source.cleanups[0]).toHaveBeenCalledTimes(1);
   });
+});
+
+function tableScanFixture() {
+  const scan = scanLayoutFixture();
+  const { original, paint, session } = scan;
+  original.fill(255);
+  const black = [0, 0, 0, 255];
+  for (const x of [4, 50, 95]) paint(x, 5, 1, 61, black);
+  for (const y of [5, 35, 65]) paint(4, y, 92, 1, black);
+  for (const [x, y] of [
+    [12, 13],
+    [62, 13],
+    [12, 43],
+  ])
+    paint(x, y, 14, 8, black);
+  vi.stubGlobal(
+    "ImageData",
+    class {
+      constructor(
+        public data: Uint8ClampedArray,
+        public width: number,
+        public height: number,
+      ) {}
+    },
+  );
+  const line = (text: string, x: number, y: number, confidence = 90) => ({
+    text,
+    confidence,
+    bbox: { x0: x, y0: y, x1: x + 14, y1: y + 8 },
+  });
+  const pass = {
+    text: "Alpha",
+    confidence: 93,
+    lines: [line("Alpha", 12, 13)],
+  };
+  const crop = {
+    text: "Alpha Beta\n3",
+    confidence: 86,
+    lines: [line("Alpha", 8, 8), line("Beta", 58, 8, 64), line("3", 8, 38)],
+  };
+  session.recognize.mockResolvedValueOnce(pass);
+  return { ...scan, crop };
+}
+
+describe("smart scanned table integration", () => {
+  it("counts a crop as part of its original page, keeps its warnings and frees the two canvases", async () => {
+    const { session, canvases, crop } = tableScanFixture();
+    const totals: number[] = [];
+    session.recognize.mockImplementationOnce(async () => {
+      const report = boundary.createOcrSession.mock.calls[0][2];
+      report(0, "recognizing text");
+      report(0.7, "recognizing text");
+      return crop;
+    });
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+      onOcrProgress: (_p, _n, _t, total) => totals.push(total),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const xml = strFromU8(archive["word/document.xml"]);
+    expect(xml.match(/<w:tc>/g)).toHaveLength(4);
+    expect(xml.match(/Alpha/g)).toHaveLength(1);
+    expect(xml).toContain("Beta");
+    expect(result.ocrPages).toEqual([{ number: 1, confidence: 86 }]);
+    expect(result.warnings).toContainEqual({
+      code: "ocr-low-confidence",
+      pages: [1],
+    });
+    expect(session.recognize).toHaveBeenCalledTimes(2);
+    expect(session.recognize).toHaveBeenNthCalledWith(
+      2,
+      expect.any(Blob),
+      "table",
+    );
+    expect(totals).toEqual([...totals].sort((a, b) => a - b));
+    expect(totals.at(-1)).toBe(90);
+    expect(canvases).toHaveLength(2);
+    expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
+  });
+  it("keeps deliberate space between widely separated Chinese words in the same cell", async () => {
+    const { session, crop } = tableScanFixture();
+    const line = crop.lines[1];
+    Object.assign(line, {
+      text: "东 西",
+      words: [
+        { ...line, text: "东", bbox: { x0: 58, x1: 65, y0: 8, y1: 16 } },
+        { ...line, text: "西", bbox: { x0: 76, x1: 83, y0: 8, y1: 16 } },
+      ],
+    });
+    session.recognize.mockResolvedValueOnce(crop);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const xml = strFromU8(
+      unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+        "word/document.xml"
+      ],
+    );
+    expect(xml).toContain("东 西");
+  });
+  it.each(["missing cell", "worker failure", "crop encoding"])(
+    "returns the page OCR with a warning after %s",
+    async (kind) => {
+      const { session, crop, canvases } = tableScanFixture();
+      if (kind === "missing cell")
+        session.recognize.mockResolvedValueOnce({
+          ...crop,
+          lines: crop.lines.slice(0, 2),
+        });
+      if (kind === "worker failure")
+        session.recognize.mockRejectedValueOnce(
+          new OcrError("ocr-failed", "failed"),
+        );
+      if (kind === "crop encoding")
+        vi.stubGlobal(
+          "ImageData",
+          class {
+            constructor() {
+              throw new DOMException("Unavailable", "InvalidStateError");
+            }
+          },
+        );
+      const result = await convertPdf(file(), {
+        kind: "word",
+        task: start().start(),
+      });
+      const xml = strFromU8(
+        unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+          "word/document.xml"
+        ],
+      );
+      expect(result.ocrPages).toEqual([{ number: 1, confidence: 93 }]);
+      expect(xml).toContain("Alpha");
+      expect(xml).not.toContain("Beta");
+      expect(xml).not.toContain("<w:tbl>");
+      expect(result.warnings).toContainEqual({
+        code: "ocr-table-fallback",
+        pages: [1],
+      });
+      expect(session.dispose).toHaveBeenCalledOnce();
+      expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
+    },
+  );
+  it("keeps the page reading and warns when a separate picture blocks the grid's reading band", async () => {
+    const { session, crop } = tableScanFixture();
+    session.recognize.mockResolvedValueOnce(crop);
+    const extract = vi.spyOn(pictures, "extractPdfPictures").mockResolvedValue([
+      {
+        bytes: new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]),
+        type: "png",
+        x: 96,
+        y: 12,
+        width: 3,
+        height: 22,
+      },
+    ]);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const xml = strFromU8(
+      unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+        "word/document.xml"
+      ],
+    );
+    expect(extract).toHaveBeenCalledOnce();
+    expect(xml).toContain("<wp:inline");
+    expect(xml).not.toContain("<w:tbl>");
+    expect(xml).toContain("Alpha");
+    expect(xml).not.toContain("Beta");
+    expect(result.ocrPages).toEqual([{ number: 1, confidence: 93 }]);
+    expect(result.warnings).toContainEqual({
+      code: "ocr-table-fallback",
+      pages: [1],
+    });
+  });
+  it("cancels during table recognition without publishing either reading", async () => {
+    const { session, source } = tableScanFixture();
+    session.recognize.mockImplementationOnce(
+      () => new Promise(() => undefined),
+    );
+    const manager = start();
+    const pending = convertPdf(file(), { kind: "word", task: manager.start() });
+    const rejection = expect(pending).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await vi.waitFor(() => expect(session.recognize).toHaveBeenCalledTimes(2));
+    manager.cancel();
+    await rejection;
+    expect(source.destroy).toHaveBeenCalledOnce();
+    expect(session.dispose).toHaveBeenCalledOnce();
+  });
+  it.each(["ocr", "ocr-layout", "text"] as const)(
+    "does not change the %s workflow for a scan with rules",
+    async (mode) => {
+      const { session } = tableScanFixture();
+      await convertPdf(
+        file(),
+        mode === "text"
+          ? { kind: "text", ocr: { language: "eng" }, task: start().start() }
+          : { kind: "word", wordMode: mode, task: start().start() },
+      );
+      expect(session.recognize).toHaveBeenCalledTimes(1);
+    },
+  );
 });
 
 describe("smart editable Word conversion", () => {

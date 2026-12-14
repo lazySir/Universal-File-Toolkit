@@ -300,6 +300,191 @@ async function scannedTextPdf(browser: Browser, chinese = false) {
   }
 }
 
+async function scannedTablePdf(
+  browser: Browser,
+  chinese: boolean,
+  aside?: string[],
+) {
+  const width = aside ? 2150 : 1500;
+  const title = chinese ? "文件处理报告" : "Project report";
+  const rows = chinese
+    ? [
+        ["项目", "负责人", "状态"],
+        ["设计", "王明", "完成"],
+        ["测试", "李华", ""],
+        ["开发", "张文", "进行中"],
+      ]
+    : [
+        ["Project", "Owner", "Status"],
+        ["Design", "Alice", "Ready"],
+        ["Testing", "Bob", ""],
+        ["Support", "Carol", "Open"],
+      ];
+  const source = await browser.newPage({
+    viewport: { width, height: 1100 },
+    deviceScaleFactor: 1,
+  });
+  let screenshot: Buffer;
+  try {
+    await source.setContent(`<!doctype html><html lang="${chinese ? "zh-CN" : "en"}"><style>
+        body{margin:100px;color:black;background:white;font:46px/1.3 ${chinese ? 'SimSun,"Microsoft YaHei",serif' : "Arial,sans-serif"}}
+        table{width:1300px;border-collapse:collapse;table-layout:fixed;margin:70px 0}
+        td{border:4px solid #222;height:140px;padding:0 36px}td:first-child{width:450px}
+        aside{position:absolute;left:1530px;top:315px;line-height:2}
+        </style>${title}<table>${rows.map((row) => `<tr>${row.map((value) => `<td>${value}</td>`).join("")}</tr>`).join("")}</table>Report 48291${aside ? `<aside>${aside.join("<br>")}</aside>` : ""}</html>`);
+    await source.evaluate(() => document.fonts.ready);
+    screenshot = await source.screenshot({ type: "png" });
+  } finally {
+    await source.close();
+  }
+  await writeFile(test.info().outputPath("source-scan.png"), screenshot);
+  const pdf = await PDFDocument.create();
+  const image = await pdf.embedPng(screenshot);
+  pdf
+    .addPage([width / 2.5, 440])
+    .drawImage(image, { x: 0, y: 0, width: width / 2.5, height: 440 });
+  const bytes = await pdf.save();
+  return { bytes, title, rows };
+}
+
+for (const language of ["eng", "chi_sim+eng"] as const) {
+  test(`default Word rebuilds an image-only table with a blank cell (${language})`, async ({
+    browser,
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const chinese = language !== "eng";
+    const { bytes, title, rows } = await scannedTablePdf(browser, chinese);
+    await page.goto("/tools/pdf-to-word");
+    expect(await extractedPageText(page, bytes)).toEqual([""]);
+    const { archive, xml, structure } = await convertDefault(
+      page,
+      bytes,
+      chinese ? "scan-table-zh.pdf" : "scan-table-en.pdf",
+      language,
+    );
+    expect(structure.tables).toBe(1);
+    expect(structure.rows).toBe(4);
+    expect(structure.cells).toEqual(rows.flat());
+    expect(structure.paragraphs).toEqual([title, "Report 48291"]);
+    await expect(
+      page.locator(".conversion-warning").filter({ hasText: "扫描表格" }),
+    ).toHaveCount(0);
+    const table = xml.slice(xml.indexOf("<w:tbl>"), xml.indexOf("</w:tbl>"));
+    const sizes = [...table.matchAll(/<w:sz w:val="(\d+)"\/>/g)].map(
+      (m) => m[1],
+    );
+    expect(sizes).toHaveLength(12);
+    expect(new Set(sizes).size).toBe(1);
+    expect(xml.indexOf(title)).toBeLessThan(xml.indexOf("<w:tbl>"));
+    expect(xml.indexOf("Report 48291")).toBeGreaterThan(
+      xml.indexOf("</w:tbl>"),
+    );
+    expect(xml).toContain("<w:tblBorders>");
+    expect(media(archive)).toEqual([]);
+    await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+  });
+}
+
+test("default Word keeps adjacent prose once and flags the scanned table page", async ({
+  browser,
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const note = ["Review notes", "Contact Sam", "Due Friday"];
+  const { bytes, title } = await scannedTablePdf(browser, false, note);
+  await page.goto("/tools/pdf-to-word");
+  expect(await extractedPageText(page, bytes)).toEqual([""]);
+  const { structure } = await convertDefault(
+    page,
+    bytes,
+    "scan-table-aside.pdf",
+    "eng",
+  );
+  expect(structure.tables).toBe(0);
+  expect(structure.text.indexOf(note[0])).toBeLessThan(
+    structure.text.indexOf(note[1]),
+  );
+  expect(structure.text.indexOf(note[1])).toBeLessThan(
+    structure.text.indexOf(note[2]),
+  );
+  for (const text of [title, ...note, "Report 48291"])
+    expect(structure.text.split(text)).toHaveLength(2);
+  await expect(
+    page.locator(".conversion-warning").filter({ hasText: "扫描表格" }),
+  ).toHaveText(
+    "第 1 页的扫描表格未能可靠还原，已保留整页识别结果。请对照原件检查漏字和数字错位。",
+  );
+});
+
+test("default Word recovers amounts from a rasterized Word report", async ({
+  page,
+}) => {
+  test.setTimeout(120_000);
+  const source = await readFile(
+    new URL("./fixtures/word-generated-report.pdf", import.meta.url),
+  );
+  await page.goto("/tools/pdf-to-word");
+  const { url, width, height } = await page.evaluate(
+    async (bytes) => {
+      const loader = "/src/lib/pdfjs-loader.ts";
+      const { pdfjsApi, pdfDocumentOptions } = await import(loader);
+      const api = await pdfjsApi();
+      const loading = api.getDocument(
+        pdfDocumentOptions(new Uint8Array(bytes).buffer),
+      );
+      try {
+        const original = await (await loading.promise).getPage(1);
+        const viewport = original.getViewport({ scale: 3 });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.ceil(viewport.width);
+        canvas.height = Math.ceil(viewport.height);
+        await original.render({ canvas, viewport }).promise;
+        return {
+          url: canvas.toDataURL("image/png"),
+          width: canvas.width / 3,
+          height: canvas.height / 3,
+        };
+      } finally {
+        await loading.destroy();
+      }
+    },
+    [...source],
+  );
+  const png = Buffer.from(url.split(",")[1], "base64");
+  await writeFile(test.info().outputPath("source-scan.png"), png);
+  const pdf = await PDFDocument.create();
+  const image = await pdf.embedPng(png);
+  pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
+  const bytes = await pdf.save();
+  expect(await extractedPageText(page, bytes)).toEqual([""]);
+  const { structure, xml } = await convertDefault(
+    page,
+    bytes,
+    "scan-table-report.pdf",
+  );
+  expect(structure.tables).toBe(1);
+  expect(structure.cells).toEqual([
+    "项目",
+    "数量",
+    "金额",
+    "文档转换",
+    "12",
+    "480.00",
+    "图片处理",
+    "8",
+    "160.00",
+    "合计",
+    "20",
+    "640.00",
+  ]);
+  expect(xml).toContain("<w:tblBorders>");
+  expect(structure.text.match(/480\.00/g)).toHaveLength(1);
+  expect(structure.text.replace(/\s/g, "")).toContain(
+    "文件处理工具项目进展报告",
+  );
+});
+
 test("default Word contains editable body paragraphs and a native numeric table", async ({
   page,
 }) => {

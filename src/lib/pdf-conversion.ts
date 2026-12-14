@@ -9,6 +9,7 @@ import { parsePageGroups } from "./pdf-processing";
 import { pdfjsApi, pdfDocumentOptions } from "./pdfjs-loader";
 import {
   getSafePdfViewport,
+  isPdfCancellation,
   PDF_RENDER_LIMITS,
   validatePdfPageCount,
 } from "./pdf-runtime";
@@ -19,6 +20,13 @@ import { collectPdfTextStyles, matchPdfTextColors } from "./pdf-text-style";
 import { createOcrSession, OcrError } from "./ocr";
 import type { OcrLanguage, OcrPage } from "./ocr";
 import { cleanOcrBackground } from "./ocr-background";
+import { ruledTables } from "./ruled-tables";
+import {
+  findAsideGap,
+  findScannedGrid,
+  recoverAsideLine,
+  recoverScanTable,
+} from "./scanned-table";
 import { analyzePdfPaint } from "./pdf-paint-order";
 import { hasUnsupportedTextVisibility } from "./pdf-text-visibility";
 import type { PdfVisibilityFont } from "./pdf-text-visibility";
@@ -159,6 +167,7 @@ export interface PdfConversionResult {
       | "ocr-layout"
       | "ocr-text-only"
       | "ocr-preserved-text"
+      | "ocr-table-fallback"
       | "ocr-low-confidence"
       | "ocr-empty";
     pages: number[];
@@ -209,6 +218,27 @@ export function positionOcrText(
         color: "000000",
       };
     });
+}
+
+function styleSmartOcr(
+  items: PositionedText[],
+  table?: { top: number; bottom: number },
+) {
+  const entries: PositionedText[] = [];
+  for (const item of items) {
+    // Table word spacing already accounts for the measured glyph gaps.
+    if (table && item.y >= table.top && item.y < table.bottom)
+      entries.push(item);
+    else
+      item.text = item.text
+        .trim()
+        .replace(/(\p{Script=Han}) (?=\p{Script=Han})/gu, "$1");
+  }
+  // OCR ink bounds vary with descenders and CJK segmentation.
+  if (!entries.length) return;
+  const sizes = entries.map((item) => item.fontSize).sort((a, b) => a - b);
+  const median = sizes[Math.floor(sizes.length / 2)];
+  for (const entry of entries) entry.fontSize = median;
 }
 
 export class PdfConversionError extends Error {
@@ -451,7 +481,7 @@ async function encodeCanvas(
   return blob;
 }
 
-async function encodeOcrBackground(
+async function encodeOcrPixels(
   image: ImageData,
   task: PdfTask,
   budget: { bytes: number },
@@ -469,6 +499,40 @@ async function encodeOcrBackground(
   } finally {
     canvas.width = 0;
     canvas.height = 0;
+  }
+}
+
+/** A second, cropped reading is optional. Failure to encode a temporary image
+ * must not invalidate the original page or spend an unbounded byte budget. */
+async function encodeTableCrop(
+  grid: NonNullable<ReturnType<typeof findScannedGrid>>,
+  task: PdfTask,
+  budget: { pixels: number; bytes: number },
+) {
+  const pixels = grid.width * grid.height;
+  if (
+    budget.pixels + pixels > PDF_RENDER_LIMITS.maxTotalExportPixels ||
+    budget.bytes >= PDF_RENDER_LIMITS.maxExportBytes
+  )
+    return;
+  budget.pixels += pixels;
+  const next = { bytes: budget.bytes };
+  try {
+    const blob = await encodeOcrPixels(
+      new ImageData(grid.pixels, grid.width, grid.height),
+      task,
+      next,
+    );
+    budget.bytes = next.bytes;
+    return blob;
+  } catch (error) {
+    task.assertCurrent();
+    if (
+      isPdfCancellation(error) ||
+      (error instanceof Error && error.name === "TimeoutError")
+    )
+      throw error;
+    return;
   }
 }
 
@@ -574,6 +638,8 @@ export async function convertPdf(
   let ocrIndex = 0;
   let ocrTotal = 0;
   let ocrPercent = 0;
+  let recognitionStart = 30;
+  let recognitionEnd = 100;
   let loading: PDFDocumentLoadingTask | undefined;
   let destroyed = false;
   const destroy = () => {
@@ -605,6 +671,7 @@ export async function convertPdf(
     const ocrPages: { number: number; confidence: number }[] = [];
     const ocrEmpty: number[] = [];
     const ocrPreservedText: number[] = [];
+    const tableFallback: number[] = [];
     const lowConfidence: number[] = [];
     const budget = { pixels: 0, bytes: 0 };
     const textOperations = new Set([
@@ -635,6 +702,10 @@ export async function convertPdf(
         };
         let pageHasText = false;
         let recognized = false;
+        const extractPictures = (
+          operators: PDFOperatorList,
+          items: PositionedText[],
+        ) => extractPdfPictures(page, operators, viewport, task, budget, items);
         const recognizePage = async (knownOperators?: PDFOperatorList) => {
           // Smart conversion caps only pages that actually need recognition.
           // Stop before allocating an eleventh raster or starting another job.
@@ -664,9 +735,17 @@ export async function convertPdf(
             ocrScale,
             budget,
             undefined,
-            options.kind === "word" && mode === "ocr-layout",
+            smart || (options.kind === "word" && mode === "ocr-layout"),
           );
           task.assertCurrent();
+          // Never reuse path geometry or text from the discarded native layer.
+          const grid =
+            smart && rendered.pixels
+              ? findScannedGrid(rendered.pixels, converted, task.assertCurrent)
+              : undefined;
+          if (smart) rendered.pixels = undefined;
+          recognitionStart = 30;
+          recognitionEnd = grid ? 75 : 100;
           ocrSession ??= createOcrSession(
             task,
             options.ocr?.language ?? "chi_sim+eng",
@@ -674,7 +753,8 @@ export async function convertPdf(
               // Engine stages each use 0..1. Keep the visible page progress monotonic.
               const percent =
                 status === "recognizing text"
-                  ? 30 + fraction * 70
+                  ? recognitionStart +
+                    fraction * (recognitionEnd - recognitionStart)
                   : fraction * 30;
               ocrPercent = Math.max(
                 ocrPercent,
@@ -688,9 +768,68 @@ export async function convertPdf(
               );
             },
           );
-          const result = await task.wait(ocrSession.recognize(rendered.blob));
+          const pageReading = await task.wait(
+            ocrSession.recognize(rendered.blob),
+          );
           task.assertCurrent();
-          converted.items = positionOcrText(result, rendered, converted);
+          const pageItems = positionOcrText(pageReading, rendered, converted);
+          let result = pageReading;
+          converted.items = pageItems;
+          // Use at most one extra job. When side text rules out a table,
+          // check a possible missing line between existing notes instead.
+          const gap = grid && findAsideGap(grid, pageReading, rendered.width);
+          const crop = gap
+            ? rendered.blob
+            : grid && (await encodeTableCrop(grid, task, budget));
+          task.assertCurrent();
+          if (grid && crop) {
+            recognitionStart = 75;
+            recognitionEnd = 100;
+            try {
+              const reading = await task.wait(
+                ocrSession.recognize(crop, gap ?? "table"),
+              );
+              task.assertCurrent();
+              const recovered = gap
+                ? recoverAsideLine(gap, pageReading, reading)
+                : recoverScanTable(grid, pageReading, reading);
+              if (recovered) {
+                converted.items = positionOcrText(
+                  recovered,
+                  rendered,
+                  converted,
+                );
+                if (!gap) converted.rules = grid.rules;
+                result = recovered;
+              }
+            } catch (error) {
+              task.assertCurrent();
+              if (!(error instanceof OcrError)) throw error;
+              // A failed worker disposes itself. Recreate it on the next page.
+              await ocrSession.dispose();
+              ocrSession = undefined;
+            }
+          }
+          if (smart) {
+            // Avoid duplicate text in pictures with either reading. Validate the
+            // final reading band with the same rules as the Word exporter.
+            converted.pictures = await extractPictures(
+              operators,
+              converted.rules
+                ? [...pageItems, ...converted.items]
+                : converted.items,
+            );
+            const table = converted.rules && ruledTables(converted)[0]?.grid;
+            if (grid && !table) {
+              tableFallback.push(number);
+              if (converted.rules) {
+                converted.rules = undefined;
+                converted.items = pageItems;
+                result = pageReading;
+              }
+            }
+            styleSmartOcr(converted.items, table);
+          }
           pageHasText = converted.items.some((item) => item.text.trim());
           recognized = true;
           ocrPages.push({ number, confidence: result.confidence });
@@ -730,7 +869,7 @@ export async function convertPdf(
             let background = rendered.blob;
             if (cleaned.editableLineIndexes.length) {
               pixels.data.set(cleaned.pixels);
-              background = await encodeOcrBackground(pixels, task, budget);
+              background = await encodeOcrPixels(pixels, task, budget);
             }
             const bytes = new Uint8Array(
               await task.wait(background.arrayBuffer()),
@@ -916,14 +1055,9 @@ export async function convertPdf(
               if (!hasText || visibilityRisk) {
                 converted.items = [];
                 await recognizePage(operatorList);
-              }
-              if (operatorList)
-                converted.pictures = await extractPdfPictures(
-                  page,
+              } else if (operatorList)
+                converted.pictures = await extractPictures(
                   operatorList,
-                  viewport,
-                  task,
-                  budget,
                   converted.items,
                 );
             } else {
@@ -1066,6 +1200,8 @@ export async function convertPdf(
       });
     if (ocrPreservedText.length)
       warnings.push({ code: "ocr-preserved-text", pages: ocrPreservedText });
+    if (tableFallback.length)
+      warnings.push({ code: "ocr-table-fallback", pages: tableFallback });
     if (lowConfidence.length)
       warnings.push({ code: "ocr-low-confidence", pages: lowConfidence });
     if (ocrEmpty.length) warnings.push({ code: "ocr-empty", pages: ocrEmpty });

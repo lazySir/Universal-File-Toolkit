@@ -170,6 +170,63 @@ describe("local OCR sessions", () => {
     await local.dispose();
     expect(worker.terminate).toHaveBeenCalledTimes(1);
   });
+  it("limits a missing side line to its rectangle and resets the page options", async () => {
+    const { task } = fixture();
+    const local = session(task, "eng");
+    const rectangle = { left: 100, top: 25, width: 200, height: 80 };
+    await local.recognize(new Blob(["page"]), rectangle);
+    await local.recognize(new Blob(["next"]));
+    expect(
+      LocalWorker.instances[0].messages.slice(-2).map((m) => m.payload.options),
+    ).toEqual([{ tessedit_pageseg_mode: "6", rectangle }, {}]);
+  });
+  it("requests a single block and bounded word boxes only for the table crop", async () => {
+    const { task } = fixture();
+    const local = session(task, "eng");
+    const line = LocalWorker.data.blocks[0].paragraphs[0].lines[0];
+    const words = [
+      {
+        text: "你好",
+        confidence: 94,
+        bbox: { x0: 12, y0: 20, x1: 55, y1: 48 },
+      },
+      {
+        text: "world",
+        confidence: 90,
+        bbox: { x0: 140, y0: 20, x1: 220, y1: 48 },
+      },
+    ];
+    Object.assign(line, { words });
+    const crop = await local.recognize(new Blob(["grid"]), "table");
+    const page = await local.recognize(new Blob(["page"]));
+    expect(crop.lines[0].words).toEqual(words);
+    expect(page.lines[0].words).toBeUndefined();
+    expect(
+      LocalWorker.instances[0].messages.slice(-2).map((m) => m.payload.options),
+    ).toEqual([{ tessedit_pageseg_mode: "6" }, {}]);
+  });
+  it.each([
+    [
+      "invalid coordinates",
+      [{ text: "X", confidence: 99, bbox: { x0: 0, y0: 0, x1: NaN, y1: 8 } }],
+      "ocr-invalid-result",
+    ],
+    [
+      "too many words",
+      Array(10001).fill({
+        text: "X",
+        confidence: 90,
+        bbox: { x0: 0, y0: 0, x1: 5, y1: 10 },
+      }),
+      "ocr-result-limit",
+    ],
+  ] as const)("rejects table crops with %s", async (_, words, code) => {
+    const { task } = fixture();
+    Object.assign(LocalWorker.data.blocks[0].paragraphs[0].lines[0], { words });
+    await expect(
+      session(task, "eng").recognize(new Blob(["grid"]), "table"),
+    ).rejects.toMatchObject({ code });
+  });
   it("clamps progress, sanitizes statuses and suppresses late callbacks after disposal", async () => {
     const { task } = fixture();
     LocalWorker.hold = "load";

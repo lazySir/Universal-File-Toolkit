@@ -2,14 +2,21 @@ import { isPdfCancellation, pdfAbortError } from "./pdf-runtime";
 import type { PdfTask } from "./pdf-runtime";
 
 export type OcrLanguage = "eng" | "chi_sim+eng";
+export interface OcrBox {
+  text: string;
+  confidence: number;
+  bbox: { x0: number; y0: number; x1: number; y1: number };
+}
+export interface OcrRectangle {
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+}
 export interface OcrPage {
   text: string;
   confidence: number;
-  lines: {
-    text: string;
-    confidence: number;
-    bbox: { x0: number; y0: number; x1: number; y1: number };
-  }[];
+  lines: (OcrBox & { words?: OcrBox[] })[];
 }
 
 export class OcrError extends Error {
@@ -26,8 +33,8 @@ export class OcrError extends Error {
   }
 }
 
-const MAX_LINES = 10_000;
-const MAX_CHARACTERS = 500_000;
+export const MAX_OCR_LINES = 10_000;
+export const MAX_OCR_CHARACTERS = 500_000;
 const STATUSES = new Set([
   "loading tesseract core",
   "initializing tesseract",
@@ -63,14 +70,37 @@ function confidence(value: unknown): number {
 }
 function text(value: unknown): string {
   if (typeof value !== "string") invalidResult();
-  if (value.length > MAX_CHARACTERS)
+  if (value.length > MAX_OCR_CHARACTERS)
     throw new OcrError(
       "ocr-result-limit",
       "This page contains too much OCR text. Try a smaller page area.",
     );
   return value;
 }
-function parsePage(value: unknown): OcrPage {
+function parseBox(raw: unknown): OcrBox {
+  const item = record(raw);
+  const box = record(item.bbox);
+  const coordinates = [box.x0, box.y0, box.x1, box.y1];
+  if (
+    !coordinates.every(
+      (coordinate) =>
+        typeof coordinate === "number" &&
+        Number.isFinite(coordinate) &&
+        coordinate >= 0 &&
+        coordinate <= 10_000_000,
+    )
+  )
+    invalidResult();
+  const [x0, y0, x1, y1] = coordinates as number[];
+  if (x1 <= x0 || y1 <= y0) invalidResult();
+  return {
+    text: text(item.text),
+    confidence: confidence(item.confidence),
+    bbox: { x0, y0, x1, y1 },
+  };
+}
+
+function parsePage(value: unknown, includeWords: boolean): OcrPage {
   const page = record(value);
   const result: OcrPage = {
     text: text(page.text),
@@ -78,6 +108,8 @@ function parsePage(value: unknown): OcrPage {
     lines: [],
   };
   let characters = 0;
+  let words = 0,
+    wordCharacters = 0;
   const blocks = page.blocks;
   if (blocks === null || blocks === undefined) {
     if (result.text.trim()) invalidResult();
@@ -91,38 +123,38 @@ function parsePage(value: unknown): OcrPage {
       const lines = record(paragraph).lines;
       if (!Array.isArray(lines)) invalidResult();
       for (const raw of lines) {
-        if (result.lines.length >= MAX_LINES)
+        if (result.lines.length >= MAX_OCR_LINES)
           throw new OcrError(
             "ocr-result-limit",
             "This page contains too many OCR lines. Try a smaller page area.",
           );
-        const line = record(raw);
-        const lineText = text(line.text);
-        characters += lineText.length;
-        if (characters > MAX_CHARACTERS)
+        const line: OcrPage["lines"][number] = parseBox(raw);
+        characters += line.text.length;
+        if (characters > MAX_OCR_CHARACTERS)
           throw new OcrError(
             "ocr-result-limit",
             "This page contains too much OCR text. Try a smaller page area.",
           );
-        const box = record(line.bbox);
-        const coordinates = [box.x0, box.y0, box.x1, box.y1];
-        if (
-          !coordinates.every(
-            (coordinate) =>
-              typeof coordinate === "number" &&
-              Number.isFinite(coordinate) &&
-              coordinate >= 0 &&
-              coordinate <= 10_000_000,
-          )
-        )
-          invalidResult();
-        const [x0, y0, x1, y1] = coordinates as number[];
-        if (x1 <= x0 || y1 <= y0) invalidResult();
-        result.lines.push({
-          text: lineText,
-          confidence: confidence(line.confidence),
-          bbox: { x0, y0, x1, y1 },
-        });
+        if (includeWords && raw.words != null) {
+          if (!Array.isArray(raw.words)) invalidResult();
+          words += raw.words.length;
+          if (words > MAX_OCR_LINES)
+            throw new OcrError(
+              "ocr-result-limit",
+              "This table contains too many OCR words.",
+            );
+          line.words = raw.words.map((value: unknown) => {
+            const word = parseBox(value);
+            wordCharacters += word.text.length;
+            if (wordCharacters > MAX_OCR_CHARACTERS)
+              throw new OcrError(
+                "ocr-result-limit",
+                "This table contains too much OCR text.",
+              );
+            return word;
+          });
+        }
+        result.lines.push(line);
       }
     }
   }
@@ -161,7 +193,7 @@ export function createOcrSession(
   task: PdfTask,
   language: OcrLanguage,
   onProgress?: (progress: number, status: string) => void,
-): { recognize(image: Blob): Promise<OcrPage>; dispose(): Promise<void> } {
+) {
   let worker: Worker | undefined;
   let initialization: Promise<void> | undefined;
   let initialized = false;
@@ -365,7 +397,10 @@ export function createOcrSession(
   unregister = task.onCancel(() => {
     void dispose();
   });
-  const recognize = (image: Blob): Promise<OcrPage> => {
+  const recognize = (
+    image: Blob,
+    layout: "page" | "table" | OcrRectangle = "page",
+  ): Promise<OcrPage> => {
     const running = queue.then(async () => {
       try {
         assertActive();
@@ -381,11 +416,24 @@ export function createOcrSession(
         assertActive();
         const result = await send(
           "recognize",
-          { image: bytes, options: {}, output: { blocks: true, text: true } },
+          // The pinned worker restores per-job parameters after recognition.
+          {
+            image: bytes,
+            options:
+              layout === "page"
+                ? {}
+                : {
+                    tessedit_pageseg_mode: "6",
+                    ...(typeof layout === "object"
+                      ? { rectangle: layout }
+                      : {}),
+                  },
+            output: { blocks: true, text: true },
+          },
           [bytes.buffer],
         );
         assertActive();
-        const page = parsePage(result);
+        const page = parsePage(result, layout === "table");
         assertActive();
         return page;
       } catch (error) {

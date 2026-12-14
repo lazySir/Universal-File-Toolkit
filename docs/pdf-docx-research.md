@@ -1,6 +1,6 @@
 # PDF → DOCX 开源研究与实施依据
 
-研究记录始于 2026-12-12，2026-12-14 补充了有框线表格和合并单元格的验证。目标是提升本地浏览器转换的可编辑性、内容完整性和结构质量。以下结论基于官方仓库的固定提交及实际源码。当前没有将研究项目的源码复制进生产代码。
+研究记录始于 2026-12-12，2026-12-14 补充了有框线表格、合并单元格和扫描表格的验证。目标是提升本地浏览器转换的可编辑性、内容完整性和结构质量。以下结论基于官方仓库的固定提交及实际源码。当前没有将研究项目的源码复制进生产代码。
 
 ## 第一阶段决策
 
@@ -50,6 +50,18 @@ pdf2docx 的 [TablesConstructor.py](https://github.com/ArtifexSoftware/pdf2docx/
 **线条的绘制范围。** 核对本机 PDF.js 6.5.438 与[对应构建的 canvas.js](https://github.com/mozilla/pdf.js/blob/0a4153349/src/display/canvas.js) 中的 `constructPath`、`getScaleForStroking` 和 `rescaleAndStroke`。路径坐标的极值不足以表示线宽和端点。对独立横竖线和闭合矩形，转换器按显示坐标展开每条边，给文字保留字体外延余量。曲线、未证实的变换、遮字粗线继续按可见像素处理。另行检查后画的白色覆盖、填充和图片，避免把已被盖住的线段作为网格依据。边线拼接使用的 0.75 点容差只用于结构推断，不放宽文字可见性判断。
 
 **Word 兼容性。** 按微软 [GridSpan](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.gridspan?view=openxml-3.0.1) 和 [VerticalMerge](https://learn.microsoft.com/en-us/dotnet/api/documentformat.openxml.wordprocessing.verticalmerge?view=openxml-3.0.1) 的定义，跨列单元格写入所占网格列数，跨行合并的起始格和续格占用相同的列。只在起始格写入文字。实测 Word 会把两个相邻的 `w:tbl` 连成一张表，加入一个空段落后才读出两张独立表。详见 [Word 验收记录](./pdf-docx-word-validation.md)。
+
+## 2026-12-14 扫描网格与局部文字识别
+
+**网格与文字分开处理。** Tesseract 的 [ImproveQuality.md 表格章节](https://github.com/tesseract-ocr/tessdoc/blob/ae096492de72820d6204b9310e45124ded9c8cd4/ImproveQuality.md#tables-recognition) 和[问题 #1714](https://github.com/tesseract-ocr/tesseract/issues/1714) 讨论了表格的区域切分与结构提取。原有整页识别在英文样例中把边框读成了 `EEE`，只找到了部分表内文字。中文样例仅留下标题与页尾。由 Word 报告生成的图片页保留了多行数字，但首个表头只读出「项」。三份都没有生成可用的 Word 表格。
+
+**可见框线。** OpenCV 4.12.0 的[方向性形态学示例](https://github.com/opencv/opencv/blob/49486f61fb25722cbcf586b7f4320921d46fb38e/samples/python/tutorial_code/imgProc/morph_lines_detection/morph_lines_detection.py) 分别使用横向和纵向结构元素提取线条，许可为 [Apache-2.0](https://github.com/opencv/opencv/blob/49486f61fb25722cbcf586b7f4320921d46fb38e/LICENSE)。这里用 TypeScript 独立实现两个方向的连续像素扫描，要求各方向的分隔线完整贯通，拒绝接触文字的线条。Word 样例的细边缘带有抗锯齿灰色，按 RGB 各通道上限 160 检查时，交点会短一个像素。将阈值改为 205 后可以识别该网格。只在白底副本中复制各格内部的像素，保留完整原图供整页识别。没有引入 OpenCV 或 Python 运行时。
+
+**识别协议。** 已核对 Tesseract.js 7.0.0 的 [worker 实现](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/index.js)、[块数据导出](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/utils/dump.js)、[识别测试](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/tests/recognize.test.mjs) 和 [Apache-2.0 许可](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/LICENSE.md)。当前 worker 可以按任务保存与恢复识别参数，指定矩形，并返回带词和字符信息的嵌套块。浏览器适配器只在表格裁图时保留并校验词框，整页仍用原设置。失败时释放 worker，避免后续页继承异常状态。未升级依赖或复制上游代码。
+
+**分区方式对照。** 使用本地模型识别去线后的表格，自动分区（PSM 3）漏掉一项中文状态。稀疏文字（PSM 11）读出了基础样例中的词，但在补充数字样例中漏掉 `3`，在报告中漏掉 `8`。单块模式（PSM 6）在这组样例中保留了行和数字，词框能把同一行拆到不同单元格。最终先用 PSM 3 读取整页，再用一次 PSM 6 读取有网格证据的裁图，避免按单元格逐次调用。核对时保留已读词序，允许「项」补为「项目」，数字冲突时退回整页结果。格内有字迹且读到文字，只能证明该格有识别结果，仍可能漏字。
+
+**旁文反例。** 表格右侧另有三行说明时，整页模型置信度为 95，仍漏读了中间一行 `Contact Sam`。本机单独识别右侧矩形和两行之间的空隙均读出了缺行。实际实现遇到这种明确的旁文空隙时，把额外一次识别用于空隙，仅接受框内的一行高置信度文字。该页不采用扫描网格，保留原先的识别行并提示核对。参见[验收结果](./pdf-conversion.md#verification)。
 
 ## 持续迭代的完成标准
 

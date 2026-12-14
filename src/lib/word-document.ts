@@ -203,7 +203,7 @@ export function pagesToText(pages: ConversionPage[]): string {
     .join("\n\f\n");
 }
 
-function textRun(item: PositionedText, prefix = ""): string {
+function runFont(item: PositionedText) {
   const size = Math.round(Math.min(400, Math.max(1, item.fontSize)) * 2);
   const font = item.fontFamily
     ? '<w:rFonts w:ascii="' +
@@ -214,6 +214,11 @@ function textRun(item: PositionedText, prefix = ""): string {
       escapeXml(item.fontFamily) +
       '"/>'
     : "";
+  return { font, size: `<w:sz w:val="${size}"/><w:szCs w:val="${size}"/>` };
+}
+
+function textRun(item: PositionedText, prefix = ""): string {
+  const { font, size } = runFont(item);
   const color =
     item.color && /^[\da-f]{6}$/i.test(item.color)
       ? '<w:color w:val="' + item.color + '"/>'
@@ -225,11 +230,8 @@ function textRun(item: PositionedText, prefix = ""): string {
     (item.italic ? "<w:i/>" : "") +
     color +
     (item.direction === "rtl" ? "<w:rtl/>" : "") +
-    '<w:sz w:val="' +
     size +
-    '"/><w:szCs w:val="' +
-    size +
-    '"/></w:rPr><w:t xml:space="preserve">' +
+    '</w:rPr><w:t xml:space="preserve">' +
     escapeXml(prefix + item.text) +
     "</w:t></w:r>"
   );
@@ -525,6 +527,9 @@ function flowTable(table: FlowTable, page: ConversionPage) {
   const tableWidth = widths.reduce((sum, value) => sum + value, 0);
   const rows = table.rows.map((row) => {
     let column = 0;
+    // Word takes the initial typing font of a blank cell from its paragraph mark.
+    const sample = row.find((cell) => cell.lines.length)?.lines[0].items[0];
+    const typing = sample && runFont(sample);
     const cells = row.map((cell) => {
       const width = widths
         .slice(column, column + cell.span)
@@ -534,7 +539,9 @@ function flowTable(table: FlowTable, page: ConversionPage) {
       const merge = cell.merge ? `<w:vMerge w:val="${cell.merge}"/>` : "";
       const content = cell.lines.length
         ? flowParagraph(cell.lines, 0)
-        : "<w:p/>";
+        : typing && cell.merge !== "continue"
+          ? `<w:p><w:pPr><w:rPr>${typing.font}${typing.size}</w:rPr></w:pPr></w:p>`
+          : "<w:p/>";
       return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${span}${merge}</w:tcPr>${content}</w:tc>`;
     });
     return "<w:tr>" + cells.join("") + "</w:tr>";

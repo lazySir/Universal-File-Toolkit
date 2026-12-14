@@ -613,6 +613,9 @@ describe("Word document export", () => {
     expect(document.match(/<w:vMerge w:val="restart"\/>/g)).toHaveLength(1);
     expect(document.match(/<w:vMerge w:val="continue"\/>/g)).toHaveLength(1);
     expect(document.match(/<w:tc>/g)).toHaveLength(9);
+    // Empty cells inherit the row's typing size. Merge continuations stay empty.
+    expect(document).toContain('<w:pPr><w:rPr><w:sz w:val="24"/>');
+    expect(document).toContain('<w:vMerge w:val="continue"/></w:tcPr><w:p/>');
     expect(document).not.toMatch(/NaN|Infinity/);
     for (const run of source.items)
       expect(document.split(">" + run.text + "</w:t>")).toHaveLength(2);

@@ -131,7 +131,7 @@ const labels = computed(() =>
           "These scores describe the recognition model's confidence, not the percentage of correct text. Check every page against the original.",
         recognizing: "Recognizing page",
         smartHint:
-          "Creates editable Word paragraphs, tables and inline pictures. Clear table borders can preserve blank and merged cells. Uses the PDF text when possible and recognizes visible text on scans or complex pages as needed. Drawings and pictures inside scans may be omitted. Layout and page count may change.",
+          "Creates editable Word paragraphs, tables and inline pictures. Bordered tables with selectable text can keep blank and merged cells. Local OCR can also recover a single upright grid with clear, continuous lines on a scan. Pictures inside scans may be omitted. Layout and page count may change.",
         smartRangesHint:
           "Optional: 1-3, 5. Leave blank for all pages. Up to 50 pages; at most 10 pages that need recognition per conversion.",
         smartOcrLocalHint:
@@ -244,7 +244,7 @@ const labels = computed(() =>
           "分数表示识别模型的置信程度，不代表文字正确的百分比，请逐页对照原文校对。",
         recognizing: "正在识别页面",
         smartHint:
-          "将文字转换为可编辑的 Word 正文和表格，并插入可单独提取的图片。框线清晰的表格可保留空白格和合并单元格。优先使用 PDF 原文，扫描页和复杂页面按需识别可见文字。绘图及扫描图内的插图可能省略，版式和页数可能改变。",
+          "优先使用 PDF 原文生成可编辑的 Word 正文和表格，并插入可单独提取的图片。原文表格可保留空白格和合并单元格。扫描页会在本机识别文字，也可尝试还原单张端正、框线完整的规则表格。扫描图内的插图可能省略，版式和页数可能改变。",
         smartRangesHint:
           "可选，例如 1-3, 5。留空转换全部页面。每次最多 50 页，其中需要识别文字的页面最多 10 页。",
         smartOcrLocalHint:
@@ -449,14 +449,22 @@ const warningMessages = computed(() =>
     )
     .map((warning) => {
       const pages = warning.pages.join(", ");
+      if (warning.code === "ocr-table-fallback")
+        return isEnglish.value
+          ? "The scanned grid on pages " +
+              pages +
+              " could not be verified. The full-page OCR result was kept. Check for missing text and misplaced values."
+          : "第 " +
+              pages +
+              " 页的扫描表格未能可靠还原，已保留整页识别结果。请对照原件检查漏字和数字错位。";
       if (warning.code === "smart-ocr")
         return isEnglish.value
           ? "Visible text on pages " +
               pages +
-              " was recognized and rebuilt as editable paragraphs. Check the recognized text, especially names and numbers."
+              " was recognized locally. Check names, numbers and table cells against the source."
           : "第 " +
               pages +
-              " 页已按可见内容识别并重建为可编辑正文，请校对识别结果，尤其是姓名和数字。";
+              " 页已按可见内容在本机识别，请对照原件校对姓名、数字和表格内容。";
       if (warning.code === "reflow-layout" && wordMode.value === "smart")
         return isEnglish.value
           ? "Pages " +

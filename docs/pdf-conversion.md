@@ -22,7 +22,7 @@ Appearance mode embeds losslessly encoded PNG page images in DOCX, preserving th
 
 TXT and editable DOCX share geometric line and reading-order recovery. Horizontal PDF text keeps its displayed baseline, allowing mixed font sizes on the same baseline to stay on one line. OCR and other fragments without a baseline use top-coordinate proximity. Column inference uses repeated horizontal separation, including lines whose baselines do not align, and supports up to three columns. Spanning content separates reading bands; repeated short aligned cells are conservatively kept in row order. Majority right-to-left content controls column direction. Word output changes text-box order in the package while keeping the original coordinates, dimensions and styling.
 
-These rules do not infer semantic paragraphs or native tables. Sparse text, sidebars, mixed writing directions, changing column widths and irregular tables remain ambiguous. Short aligned prose can resemble table cells, and a short footer that does not cross the inferred gutter can resemble the last line of a column. Review reading order for complex pages.
+The reading-order pass leaves paragraph grouping and table reconstruction to the document layout stage. Sparse text, sidebars, mixed writing directions, changing column widths and irregular tables remain ambiguous. Short aligned prose can resemble table cells, and a short footer that does not cross the inferred gutter can resemble the last line of a column. Review reading order for complex pages.
 
 ## Continuous editing and native tables
 
@@ -36,13 +36,23 @@ On native-text pages, `pdf-paint-order.ts` collects solid, nonwhite horizontal a
 
 - Each grid needs 2–24 columns and 2–200 rows, at least 10 points per column and 6 points per row. At least three cells must contain text across two or more rows and columns. Populated cells must number at least one quarter of the unmerged grid slots.
 - Each page allows up to 2,048 candidate lines, 16 grids and 1,024 grid slots. The collector also limits comparisons against later covering paints to one million per page. Exceeding those budgets disables ruled reconstruction while text visibility checks continue independently.
-- DOCX uses proportional column widths, simple half-point borders, `w:gridSpan` for horizontal spans and `w:vMerge` for vertical merges. A continuation uses the same columns as its starting cell. Only the starting cell carries the text. Wrapped lines retain styled runs in a flowing paragraph. Blank cells and continuations contain an empty paragraph. A six-point paragraph separates consecutive tables so Word keeps them independent.
+- DOCX uses proportional column widths, simple half-point borders, `w:gridSpan` for horizontal spans and `w:vMerge` for vertical merges. A continuation uses the same columns as its starting cell. Only the starting cell carries the text. Wrapped lines retain styled runs in a flowing paragraph. In rows with text, the empty paragraph in a blank cell takes its typing font and size from the first populated cell. Vertical continuations keep a bare empty paragraph. A six-point paragraph separates consecutive tables so Word keeps them independent.
+
+### Ruled tables on scanned pages
+
+Only smart Word conversion looks for a grid in the final visible raster. `scanned-table.ts` groups uninterrupted dark pixel runs in each direction. It accepts one upright rectangle whose horizontal rules share both endpoints and whose vertical rules span the full height. The grid must meet the row, column, spacing and occupancy checks above. Thick bars, dense fills, marks touching the borders and partial dividers can disqualify a grid. Multiple grids, merged cells in scans, skew and broken lines are outside this path. Pages without a qualifying candidate use ordinary full-page recognition.
+
+The full-page reading remains available while the converter checks a second reading. For a table, it copies only cell interiors onto a white crop and reads it as one block. Word boxes must fit inside the detected cells, and their text must account for the corresponding OCR line. Every cell with at least six ink pixels needs recognized content. Empty cells cannot acquire text. These checks cannot prove every character was read. The converter checks overlapping first-pass tokens in order and rejects conflicting numbers. It can ignore a low-confidence nonnumeric artifact spanning at least 90% of the grid width. It also checks the final table geometry against independent pictures before accepting the replacement.
+
+If recognized prose sits beside the grid, the table cannot occupy a separate reading band. When two aligned side lines have a single unusually large gap, the converter uses its one additional reading on that unoccupied rectangle instead. It adds at most one line, wholly within the gap, with both line and block recognition scores of at least 85. The original lines remain. When a candidate cannot be reconstructed, including after an optional encoding or recognition failure, `ocr-table-fallback` identifies the page. Missing text in the full-page reading can still be missing from the output. Cancellation and timeout stop the job.
+
+Accepted tables use the same proportional widths and Word borders as native grids. The median estimated font size keeps OCR glyph heights from driving inconsistent cell sizes. Closely spaced Chinese words join within a cell, while wider gaps and English word boundaries retain a space. In surrounding smart OCR text, the converter trims line endings and removes single segmentation spaces between Chinese characters. Proofread spacing as well as content.
 
 ### Text-based fallback
 
-Outside accepted grids, table inference requires at least three nearby rows with two to six cells, stable left or right edges and a column with repeated numeric content. Adjacent font fragments stay within the same cell. Plain aligned prose and two-row numeric samples without grid evidence remain paragraphs. Both table paths set table, column and cell widths with fixed layout and keep section breaks outside cells. Scanned grid lines, nested tables, exact source border styling and cross-page table semantics are unsupported.
+Outside accepted grids, table inference requires at least three nearby rows with two to six cells, stable left or right edges and a column with repeated numeric content. Adjacent font fragments stay within the same cell. Plain aligned prose and two-row numeric samples without grid evidence remain paragraphs. Both table paths set table, column and cell widths with fixed layout and keep section breaks outside cells. Nested tables, exact source border styling and cross-page table semantics remain unsupported.
 
-Reflowed text pages contain no page background, photos or decorative graphics. Their original positions and page counts are not preserved. Page boundaries remain section boundaries, and content may expand onto additional pages. Scanned pages and pages that need a layout fallback remain page images; a wholly scanned reflow conversion also returns images with a warning. The UI explains these differences before conversion and reports affected page numbers afterward. OCR modes keep their existing behavior.
+In the separate **Easy editing** (`reflow`) mode, text pages omit the page background, photos and decorative graphics. Their original positions and page counts are not preserved. Page boundaries remain section boundaries, and content may expand onto additional pages. Scanned pages and pages that need a layout fallback remain page images; a wholly scanned reflow conversion also returns images with a warning. The UI explains these differences before conversion and reports affected page numbers afterward. OCR modes keep their existing behavior.
 
 ### Default editable body and pictures
 
@@ -84,7 +94,7 @@ Recognition resources are served from the same origin as the app, including the 
 
 When a page contains one axis-aligned image covering the entire page and no text-drawing operations, OCR rendering uses the source image's pixel density, capped at 216 DPI. This avoids unnecessary interpolation of scan pixels. Other page layouts default to 216 DPI. Pixel and dimension budgets can lower the actual resolution further. Recognized boxes are mapped from the resulting raster's actual pixel dimensions back to PDF points, where 72 points equal one inch.
 
-Smart Word conversion permits up to 50 selected pages, of which at most 10 may require recognition. It rejects an eleventh recognition page before allocating its raster. Explicit OCR modes and TXT with OCR cap the complete selected set at 10 pages. Other limits remain 50 selected pages for Word/images and 100 for text, with a 1,000-page source-document cap. Page rendering and output allocation remain bounded.
+Smart Word conversion permits up to 50 selected pages, of which at most 10 may require recognition. It rejects an eleventh recognition page before allocating its raster. Each candidate page can use one additional recognition job, counted with that page. Table crops share the cumulative rendering and encoding budgets. A failed recognition worker is discarded before the next page. Explicit OCR modes and TXT with OCR cap the complete selected set at 10 pages. Other limits remain 50 selected pages for Word/images and 100 for text, with a 1,000-page source-document cap. Page rendering and output allocation remain bounded.
 
 | OCR resource                | Limit                                                                |
 | --------------------------- | -------------------------------------------------------------------- |
@@ -92,20 +102,29 @@ Smart Word conversion permits up to 50 selected pages, of which at most 10 may r
 | Explicit OCR selection      | 10, including pages with a text layer                                |
 | Requested raster density    | At most 216 DPI, or 3 pixels per PDF point                           |
 | Raster allocation per page  | At most 4,096 pixels per dimension and 8,000,000 pixels total        |
+| Scan grid analysis          | At most 512 strokes per direction and 4,000,000 pixels per crop      |
+| Table verification          | At most 200,000 box comparisons and 1,000,000 compared characters    |
+| Table word boxes            | At most 10,000 words and 500,000 UTF-16 code units per crop          |
 | Recognition result per page | At most 500,000 UTF-16 code units and 10,000 line entries            |
 | UI task deadline            | 300 seconds with OCR enabled; other PDF tasks default to 120 seconds |
 
-OCR results require proofreading against the source, especially numbers, names, punctuation and reading order. Word exports explain the selected mode's approximate layout, omitted graphics or preserved uneditable scan text; low-confidence and empty results include page numbers. Each recognized page's model confidence is shown. A page is flagged when its overall confidence or any recognized line's confidence is below 70; the score does not represent text accuracy. Resource-loading and recognition failures have distinct messages. Native editable Word tables, handwriting, equations and reliable complex-layout reconstruction are not currently provided by these modes.
+OCR results require proofreading against the source, especially numbers, names, punctuation and reading order. Word exports explain the selected mode's approximate layout, omitted graphics or preserved uneditable scan text; low-confidence and empty results include page numbers. Each recognized page's model confidence is shown. A score below 70 on the page or a retained line triggers a warning. For an accepted table the crop score must reach 70. Cell lines use the lowest contributing line or word score. The page uses the lower of the two reading scores when surrounding prose remains, or the crop score for a table alone. These model scores do not measure character accuracy. Resource-loading and recognition failures have distinct messages. The two explicit OCR modes produce positioned text without native tables. Handwriting, equations and complex layouts still need manual review.
 
 ### Adapter version and maintenance
 
 The current lockfile resolves Tesseract.js and tesseract.js-core to 7.0.0, with the `eng` and `chi_sim` data packages at 1.0.0. The browser uses a small adapter for the Tesseract.js 7.0.0 worker message protocol, following its `src/createWorker.js` and `src/worker/browser/loadImage.js`. It owns the native Worker from construction so cancellation can terminate it while the engine or language data is still loading.
 
-The adapter currently sends encoded image bytes, uses LSTM-only recognition (`OEM` 1), automatic page segmentation (`PSM` 3), and explicitly requests both text and block output. It validates job identifiers, action names, coordinates, confidence ranges and result sizes before accepting results. These details are tied to the installed worker version. On an OCR dependency update, compare the upstream protocol, constants, image payload and output shape again; rerun recognition, failed-loading, cancellation and resource-lifetime checks before releasing the new bundle.
+The adapter currently sends encoded image bytes, uses LSTM-only recognition (`OEM` 1), automatic page segmentation (`PSM` 3) for full pages, and explicitly requests both text and block output. The optional reading uses single-block segmentation (`PSM` 6) for that job only. Side-note rectangles use full-page coordinates. Table crops use crop-relative word coordinates, translated back to the page before placement. The adapter validates job identifiers, action names, coordinates, confidence ranges and result sizes, including optional word boxes for table crops. These details are tied to the installed worker version. On an OCR dependency update, compare the upstream protocol, constants, image payload and output shape again; rerun recognition, failed-loading, cancellation and resource-lifetime checks before releasing the new bundle.
 
 The language packages declare MIT metadata, while the deployed models have verified Apache-2.0 provenance. The [third-party notices](../THIRD_PARTY_NOTICES.md) record the fixed upstream model revision, file identifiers and checked-in license texts. Those records cover the named components and are not a complete licensing audit of every component compiled into the WebAssembly core.
 
 ## Verification
+
+The scanned-table update on December 14, 2026 passed **541 unit tests** across 26 files and **49 Chromium tests**. Type checking and the production build passed. ESLint reported no errors and 521 existing Vue warnings. The build still reports large chunks and mixed static and dynamic imports of `fflate`.
+
+The browser verified an empty PDF text layer in all four new scans. The original English and Chinese samples lost most of their table text. The rasterized Word report lost the second character of the first heading (`项目`) and flattened its rows into paragraphs. Each now yields a bordered four-row, three-column Word table. All 36 cells match the fixtures, including two blanks and the amounts `480.00`, `160.00` and `640.00`. Six edits survived a Microsoft Word save and reopen. The report's chart remains absent even though its caption is present. See the [Word validation record](./pdf-docx-word-validation.md).
+
+In the fourth sample the page reading missed `Contact Sam` between `Review notes` and `Due Friday`. The extra rectangle reading restored it. All three side lines appear once, in order. This sample produces no ruled table and displays a page 1 warning. Only part of the table text survives the full-page reading. Additional tests cover invalid geometry and words, conflicting numbers, separate pictures, crop failures, progress, cancellation and the unchanged explicit OCR and TXT paths.
 
 On December 14, 2026 the ruled-table update passed **494 unit tests** across 25 files and **45 Chromium tests**. Type checking, ESLint, formatting, whitespace checks and production build passed. ESLint reported 521 existing Vue template warnings and no errors. The existing large-chunk and mixed `fflate` import warnings remain.
 
@@ -152,7 +171,7 @@ Recognition quality still needs evaluation on skewed pages, faint text, low-reso
 
 ## Further conversion work
 
-- Extend table recovery to scans and multi-page layouts and improve paragraph, column and reading-order recovery.
+- Extend table recovery to skewed scans, scanned merges and multi-page layouts and improve paragraph, column and reading-order recovery.
 - Add searchable PDF output with a recognized text layer.
 - Support queued batch conversions while keeping per-task page and memory limits.
 - Maintain realistic quality samples and compare recognition accuracy, retained content and rendering across Word applications.
