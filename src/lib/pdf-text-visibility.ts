@@ -1,3 +1,4 @@
+import { intersectClip, rectangleBounds } from "./pdf-rules";
 import type { PositionedText } from "./word-document";
 
 type OperatorList = { fnArray: number[]; argsArray: unknown[][] };
@@ -198,77 +199,6 @@ function operationTextBounds(
   return result;
 }
 
-function rectangleBounds(
-  paths: unknown,
-  matrix: number[] | undefined,
-  page: PageGeometry | undefined,
-): Bounds | undefined {
-  if (
-    !Array.isArray(paths) ||
-    paths.length !== 1 ||
-    !matrix ||
-    !page ||
-    !matrix.every(Number.isFinite)
-  )
-    return undefined;
-  // PDF.js 6.5 packs DrawOPS as M x y L x y L x y L x y Z.
-  // Reject curves, extra subpaths and open polygons, even with a page-sized bbox.
-  const path = numbers(paths[0], 13);
-  if (
-    !path ||
-    path[0] !== 0 ||
-    path[3] !== 1 ||
-    path[6] !== 1 ||
-    path[9] !== 1 ||
-    path[12] !== 4
-  )
-    return undefined;
-  const [x0, y0, x1, y1, x2, y2, x3, y3] = [
-    path[1],
-    path[2],
-    path[4],
-    path[5],
-    path[7],
-    path[8],
-    path[10],
-    path[11],
-  ];
-  const rectangle =
-    (x0 === x3 &&
-      x1 === x2 &&
-      y0 === y1 &&
-      y2 === y3 &&
-      x0 !== x1 &&
-      y0 !== y2) ||
-    (x0 === x1 &&
-      x2 === x3 &&
-      y0 === y3 &&
-      y1 === y2 &&
-      x0 !== x2 &&
-      y0 !== y1);
-  const aligned =
-    (matrix[1] === 0 &&
-      matrix[2] === 0 &&
-      matrix[0] !== 0 &&
-      matrix[3] !== 0) ||
-    (matrix[0] === 0 && matrix[3] === 0 && matrix[1] !== 0 && matrix[2] !== 0);
-  if (!rectangle || !aligned) return undefined;
-  const xs = [
-    matrix[0] * x0 + matrix[2] * y0 + matrix[4],
-    matrix[0] * x2 + matrix[2] * y2 + matrix[4],
-  ];
-  const ys = [
-    matrix[1] * x0 + matrix[3] * y0 + matrix[5],
-    matrix[1] * x2 + matrix[3] * y2 + matrix[5],
-  ];
-  if (
-    ![...xs, ...ys].every(Number.isFinite) ||
-    ![page.width, page.height].every((n) => Number.isFinite(n) && n > 0)
-  )
-    return undefined;
-  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
-}
-
 function contains(bounds: Bounds, text: Bounds | undefined): boolean {
   // Word exports often round page-wide Float32 paths slightly inside the paper
   // edge. Accept only exact containment of every expanded text box, with no
@@ -290,17 +220,6 @@ function containsPage(bounds: Bounds, page: PageGeometry | undefined): boolean {
     bounds[2] >= page.width &&
     bounds[3] >= page.height,
   );
-}
-
-function intersect(a: Bounds | undefined, b: Bounds): Bounds {
-  return a
-    ? [
-        Math.max(a[0], b[0]),
-        Math.max(a[1], b[1]),
-        Math.min(a[2], b[2]),
-        Math.min(a[3], b[3]),
-      ]
-    : b;
 }
 
 /**
@@ -405,8 +324,12 @@ export function hasUnsupportedTextVisibility(
     } else if (operation === ops.constructPath && pendingClip) {
       // Rectangles intersect in viewport coordinates at the time of clipping.
       // Curves, holes and unproven paths keep independent uncertainty.
-      const rectangle = rectangleBounds(args[1], matrix, page);
-      if (rectangle) rectangleClip = intersect(rectangleClip, rectangle);
+      const rectangle =
+        page &&
+        [page.width, page.height].every((n) => Number.isFinite(n) && n > 0)
+          ? rectangleBounds(args[1], matrix)
+          : undefined;
+      if (rectangle) rectangleClip = intersectClip(rectangleClip, rectangle);
       else unknownClip = true;
       pendingClip = false;
     } else if (

@@ -1,5 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
-import { PDFDocument, StandardFonts } from "pdf-lib";
+import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
 import { readFile, writeFile } from "node:fs/promises";
 import { strFromU8, unzipSync } from "fflate";
 
@@ -103,6 +103,70 @@ test("flowing Word contains continuous paragraphs and a native numeric table", a
   await expect(page.locator(".conversion-warning").first()).toContainText(
     /重排|flowing/,
   );
+});
+
+test("flowing Word rebuilds a Chinese table printed with a page clip", async ({
+  page,
+  browser,
+}) => {
+  const source = await browser.newPage();
+  let pdf: Buffer;
+  try {
+    await source.setContent(`<!doctype html><html lang="zh-CN"><style>
+      body{font:16px SimSun,serif}table{border-collapse:collapse;width:640px;margin:40px 0}
+      td,th{border:1px solid #222;padding:10px;text-align:left}</style>
+      <p>活动名单</p><table><tr><th colspan="2">姓名和分工</th><th>地点</th></tr>
+      <tr><td>李明</td><td>接待</td><td>前厅</td></tr>
+      <tr><td>张娜</td><td>讲解</td><td></td></tr></table><p>名单结束</p></html>`);
+    pdf = await source.pdf({ format: "A4" });
+  } finally {
+    await source.close();
+  }
+  await writeFile(test.info().outputPath("source.pdf"), pdf);
+  const { xml } = await convert(page, pdf, "printed-table.pdf");
+  expect(xml.match(/<w:tbl>/g)).toHaveLength(1);
+  expect(xml.match(/<w:tr>/g)).toHaveLength(3);
+  expect(xml.match(/<w:tc>/g)).toHaveLength(8);
+  expect(xml).toContain('<w:gridSpan w:val="2"/>');
+  expect(xml).toContain("<w:tblBorders>");
+  const body = xml.replace(/<[^>]+>/g, "").replace(/\s+/g, "");
+  expect(body).toBe("活动名单姓名和分工地点李明接待前厅张娜讲解名单结束");
+});
+
+test("flowing Word separates two adjacent grids without intervening text", async ({
+  page,
+}) => {
+  const pdf = await PDFDocument.create();
+  const source = pdf.addPage([612, 792]);
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  for (const [index, name] of ["Morning", "Evening"].entries()) {
+    const top = 720 - index * 180;
+    for (const [row, values] of [
+      [name, "Team"],
+      ["Editor", "Review"],
+    ].entries()) {
+      for (const [col, text] of values.entries()) {
+        const x = 50 + col * 235,
+          y = top - (row + 1) * 42;
+        source.drawRectangle({
+          x,
+          y,
+          width: 235,
+          height: 42,
+          borderWidth: 1,
+          borderColor: rgb(0, 0, 0),
+          color: row === 0 ? rgb(0.9, 0.95, 1) : undefined,
+        });
+        source.drawText(text, { font, size: 12, x: x + 10, y: y + 16 });
+      }
+    }
+  }
+  const bytes = await pdf.save();
+  await writeFile(test.info().outputPath("source.pdf"), bytes);
+  const { xml } = await convert(page, bytes, "adjacent-tables.pdf");
+  expect(xml.match(/<w:tbl>/g)).toHaveLength(2);
+  expect(xml.indexOf("Morning")).toBeLessThan(xml.indexOf("Evening"));
+  expect(xml).toMatch(/<\/w:tbl><w:p>.*?<\/w:p><w:tbl>/);
 });
 
 test("flowing Word retains Chinese content and an image-only source page", async ({

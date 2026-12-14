@@ -19,7 +19,7 @@ import { collectPdfTextStyles, matchPdfTextColors } from "./pdf-text-style";
 import { createOcrSession, OcrError } from "./ocr";
 import type { OcrLanguage, OcrPage } from "./ocr";
 import { cleanOcrBackground } from "./ocr-background";
-import { hasTextOcclusionRisk } from "./pdf-paint-order";
+import { analyzePdfPaint } from "./pdf-paint-order";
 import { hasUnsupportedTextVisibility } from "./pdf-text-visibility";
 import type { PdfVisibilityFont } from "./pdf-text-visibility";
 import { extractPdfPictures } from "./pdf-pictures";
@@ -870,6 +870,12 @@ export async function convertPdf(
           if (options.kind === "word") {
             // Visibility constraints can make extracted characters differ from
             // what is actually painted. Never reuse those strings for OCR pages.
+            const paint = analyzePdfPaint(
+              operatorList,
+              pdfjs.OPS,
+              viewport.transform,
+              converted.items,
+            );
             const visibilityRisk =
               hasUnsupportedCompositing(operatorList, pdfjs.OPS.setGState) ||
               hasUnsupportedTextVisibility(
@@ -879,15 +885,7 @@ export async function convertPdf(
                 smart ? converted.items : undefined,
                 visibilityFonts,
               ) ||
-              Boolean(
-                operatorList &&
-                hasTextOcclusionRisk(
-                  operatorList,
-                  pdfjs.OPS,
-                  viewport.transform,
-                  converted.items,
-                ),
-              ) ||
+              paint.occluded ||
               Boolean(
                 operatorList?.fnArray.some((operation, operationIndex) => {
                   if (operation !== pdfjs.OPS.setTextRenderingMode)
@@ -904,6 +902,13 @@ export async function convertPdf(
                   );
                 }),
               );
+            if (
+              hasText &&
+              !visibilityRisk &&
+              (smart || mode === "reflow") &&
+              paint.rules.length
+            )
+              converted.rules = paint.rules;
             if (smart) {
               // Reflow can retain native characters even when exact colors or
               // text-box geometry cannot be recovered. Only visibility risks

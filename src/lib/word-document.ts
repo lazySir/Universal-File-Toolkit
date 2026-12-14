@@ -1,6 +1,11 @@
 import { strToU8, zipSync } from "fflate";
 import { getTextLines, type TextLine } from "./text-layout";
-import { getEditableBlocks, type FlowBlock } from "./document-layout";
+import {
+  getEditableBlocks,
+  type FlowBlock,
+  type FlowTable,
+} from "./document-layout";
+import type { PdfRule } from "./pdf-rules";
 
 export interface PositionedText {
   text: string;
@@ -34,6 +39,7 @@ export interface ConversionPage {
   width: number;
   height: number;
   items: PositionedText[];
+  rules?: PdfRule[];
   pictures?: ConversionPicture[];
   image?: {
     bytes: Uint8Array;
@@ -376,10 +382,15 @@ function flowPicturePositions(page: ConversionPage, blocks: FlowBlock[]) {
     { picture: ConversionPicture; index: number; column: number }[]
   >();
   if (!page.pictures?.length) return positions;
-  const anchors = blocks.flatMap((block) =>
-    (block.type === "paragraph"
-      ? block.lines.map((line) => [line])
-      : [block.rows.flat()]
+  const anchors = blocks.flatMap((block) => {
+    if (block.type === "table" && block.grid) {
+      const { xs, top, bottom } = block.grid;
+      return [{ y: top, bottom, left: xs[0], right: xs[xs.length - 1] }];
+    }
+    return (
+      block.type === "paragraph"
+        ? block.lines.map((line) => [line])
+        : [block.rows.flatMap((row) => row.flatMap((cell) => cell.lines))]
     ).map((lines) => ({
       y: Math.min(...lines.map((line) => line.y)),
       bottom: Math.max(...lines.map((line) => line.y + line.height)),
@@ -391,8 +402,8 @@ function flowPicturePositions(page: ConversionPage, blocks: FlowBlock[]) {
           line.items.map((item) => item.x + item.width),
         ),
       ),
-    })),
-  );
+    }));
+  });
   // Spanning headings, tables and footers bound the column bands. A return to
   // an earlier y inside a band marks the next column in the recovered reading order.
   const bands: { start: number; end: number; top: number; bottom: number }[] =
@@ -471,6 +482,74 @@ function flowPicturePositions(page: ConversionPage, blocks: FlowBlock[]) {
   return positions;
 }
 
+function tableWidths(table: FlowTable, available: number): number[] {
+  if (table.grid) {
+    const { xs } = table.grid;
+    const width = xs[xs.length - 1] - xs[0];
+    const boundaries = xs.map((x) =>
+      Math.round(((x - xs[0]) / width) * available),
+    );
+    return boundaries.slice(1).map((end, i) => end - boundaries[i]);
+  }
+  const columns = table.rows[0].length;
+  const starts = Array<number>(columns).fill(Infinity);
+  let right = -Infinity;
+  for (const row of table.rows)
+    row.forEach((cell, index) => {
+      for (const item of cell.lines[0].items) {
+        starts[index] = Math.min(starts[index], item.x);
+        if (index === columns - 1) right = Math.max(right, item.x + item.width);
+      }
+    });
+  const sourceWidth = Math.max(1, right - starts[0]);
+  return starts.map((start, index) =>
+    Math.max(
+      1,
+      Math.round(
+        (((starts[index + 1] ?? right) - start) / sourceWidth) * available,
+      ),
+    ),
+  );
+}
+
+const gridBorders =
+  "<w:tblBorders>" +
+  ["top", "left", "bottom", "right", "insideH", "insideV"]
+    .map((side) => `<w:${side} w:val="single" w:sz="4" w:color="auto"/>`)
+    .join("") +
+  "</w:tblBorders>";
+
+function flowTable(table: FlowTable, page: ConversionPage) {
+  const available = Math.round((page.width - flowMargin(page) * 2) * 20);
+  const widths = tableWidths(table, available);
+  const tableWidth = widths.reduce((sum, value) => sum + value, 0);
+  const rows = table.rows.map((row) => {
+    let column = 0;
+    const cells = row.map((cell) => {
+      const width = widths
+        .slice(column, column + cell.span)
+        .reduce((sum, value) => sum + value, 0);
+      column += cell.span;
+      const span = cell.span > 1 ? `<w:gridSpan w:val="${cell.span}"/>` : "";
+      const merge = cell.merge ? `<w:vMerge w:val="${cell.merge}"/>` : "";
+      const content = cell.lines.length
+        ? flowParagraph(cell.lines, 0)
+        : "<w:p/>";
+      return `<w:tc><w:tcPr><w:tcW w:w="${width}" w:type="dxa"/>${span}${merge}</w:tcPr>${content}</w:tc>`;
+    });
+    return "<w:tr>" + cells.join("") + "</w:tr>";
+  });
+  return (
+    `<w:tbl><w:tblPr><w:tblW w:w="${tableWidth}" w:type="dxa"/>` +
+    (table.grid ? gridBorders : "") +
+    '<w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>' +
+    widths.map((width) => `<w:gridCol w:w="${width}"/>`).join("") +
+    "</w:tblGrid>" +
+    rows.join("") +
+    "</w:tbl>"
+  );
+}
+
 function flowParagraphs(page: ConversionPage, pageIndex: number): string[] {
   const blocks = getEditableBlocks(page);
   if (!blocks.length && page.image) return [imageParagraph(page, pageIndex)];
@@ -498,55 +577,12 @@ function flowParagraphs(page: ConversionPage, pageIndex: number): string[] {
     }
     appendPictures();
     position++;
-    const columns = block.rows[0].length;
-    const starts = Array(columns).fill(Infinity) as number[];
-    const ends = Array(columns).fill(-Infinity) as number[];
-    for (const row of block.rows)
-      row.forEach((cell, index) => {
-        for (const item of cell.items) {
-          starts[index] = Math.min(starts[index], item.x);
-          ends[index] = Math.max(ends[index], item.x + item.width);
-        }
-      });
-    const sourceWidth = Math.max(1, ends[columns - 1] - starts[0]);
-    const available = Math.round((page.width - flowMargin(page) * 2) * 20);
-    const widths = starts.map((start, index) =>
-      Math.max(
-        1,
-        Math.round(
-          (((index + 1 < columns ? starts[index + 1] : ends[index]) - start) /
-            sourceWidth) *
-            available,
-        ),
-      ),
-    );
-    const tableWidth = widths.reduce((sum, value) => sum + value, 0);
-    const rows = block.rows
-      .map(
-        (row) =>
-          "<w:tr>" +
-          row
-            .map(
-              (cell, index) =>
-                '<w:tc><w:tcPr><w:tcW w:w="' +
-                widths[index] +
-                '" w:type="dxa"/></w:tcPr>' +
-                flowParagraph([cell], 0) +
-                "</w:tc>",
-            )
-            .join("") +
-          "</w:tr>",
-      )
-      .join("");
-    paragraphs.push(
-      '<w:tbl><w:tblPr><w:tblW w:w="' +
-        tableWidth +
-        '" w:type="dxa"/><w:tblLayout w:type="fixed"/><w:tblCellMar><w:top w:w="40" w:type="dxa"/><w:left w:w="60" w:type="dxa"/><w:bottom w:w="40" w:type="dxa"/><w:right w:w="60" w:type="dxa"/></w:tblCellMar></w:tblPr><w:tblGrid>' +
-        widths.map((width) => '<w:gridCol w:w="' + width + '"/>').join("") +
-        "</w:tblGrid>" +
-        rows +
-        "</w:tbl>",
-    );
+    // Word coalesces adjacent w:tbl elements into one table without a paragraph.
+    if (paragraphs[paragraphs.length - 1]?.startsWith("<w:tbl>"))
+      paragraphs.push(
+        '<w:p><w:pPr><w:spacing w:line="120" w:lineRule="exact"/></w:pPr></w:p>',
+      );
+    paragraphs.push(flowTable(block, page));
   }
   appendPictures();
   // Section properties must stay in a body paragraph, never in a table cell.

@@ -131,7 +131,7 @@ const labels = computed(() =>
           "These scores describe the recognition model's confidence, not the percentage of correct text. Check every page against the original.",
         recognizing: "Recognizing page",
         smartHint:
-          "Converts text into editable Word paragraphs and basic tables, with separable pictures inserted inline. Uses PDF text when possible and recognizes visible text on scans or complex pages when needed. Drawings and pictures inside scans may be omitted; layout and page count may change.",
+          "Creates editable Word paragraphs, tables and inline pictures. Clear table borders can preserve blank and merged cells. Uses the PDF text when possible and recognizes visible text on scans or complex pages as needed. Drawings and pictures inside scans may be omitted. Layout and page count may change.",
         smartRangesHint:
           "Optional: 1-3, 5. Leave blank for all pages. Up to 50 pages; at most 10 pages that need recognition per conversion.",
         smartOcrLocalHint:
@@ -139,7 +139,7 @@ const labels = computed(() =>
         editableHint:
           "Positions text boxes over the original graphics to preserve page layout, columns and table borders. Fonts may substitute; tables are not editable Word tables. For scanned text, choose OCR.",
         reflowHint:
-          "Rebuilds text as continuous Word paragraphs and recognizes some aligned numeric tables. Text pages omit photos, graphics and original page positions; page count may change. Scans and pages that cannot be safely reconstructed stay as images. Choose Keep layout for page fidelity.",
+          "Rebuilds text as continuous Word paragraphs and recognizes some bordered tables and aligned numeric tables. Text pages omit photos, graphics and original page positions. Page count may change. Scans and pages that cannot be safely reconstructed stay as images. Choose Keep layout for page fidelity.",
         appearanceHint:
           "Places each page as an image in Word, preserving its appearance. Text cannot be edited or searched in this mode.",
         conversionRangesHint:
@@ -244,7 +244,7 @@ const labels = computed(() =>
           "分数表示识别模型的置信程度，不代表文字正确的百分比，请逐页对照原文校对。",
         recognizing: "正在识别页面",
         smartHint:
-          "将文字转换为可直接修改的 Word 正文与基础表格，可单独提取的插图插入正文。优先使用 PDF 原文；扫描页和复杂页面按需识别可见文字。绘图及扫描图内的插图可能省略，版式和页数可能改变。",
+          "将文字转换为可编辑的 Word 正文和表格，并插入可单独提取的图片。框线清晰的表格可保留空白格和合并单元格。优先使用 PDF 原文，扫描页和复杂页面按需识别可见文字。绘图及扫描图内的插图可能省略，版式和页数可能改变。",
         smartRangesHint:
           "可选，例如 1-3, 5。留空转换全部页面。每次最多 50 页，其中需要识别文字的页面最多 10 页。",
         smartOcrLocalHint:
@@ -252,7 +252,7 @@ const labels = computed(() =>
         editableHint:
           "按原位置放置可编辑文本框，保留图片、分栏位置和表格边框。缺少的字体会被替换；表格不会转换成可编辑的 Word 表格。扫描文字可选择 OCR 识别。",
         reflowHint:
-          "将文字重排为可连续编辑的 Word 段落，识别部分对齐的数字表格。文字页不保留照片、图形和原始位置，页数可能改变；扫描页和无法安全重建的页面保留为图片。需要原始版面请选择「保留排版」。",
+          "将文字重排为可连续编辑的 Word 段落，识别部分有框线的表格和对齐的数字表格。文字页不保留照片、图形和原始位置，页数可能改变。扫描页和无法安全重建的页面保留为图片。需要原始版面请选择「保留排版」。",
         appearanceHint:
           "将每页作为图片放入 Word，尽量保持原始外观。此模式中的文字无法编辑或搜索。",
         conversionRangesHint:

@@ -575,6 +575,51 @@ describe("Word document export", () => {
     );
   });
 
+  it("writes explicit widths, rectangular merges, empty cells and borders for ruled tables", () => {
+    const source = page([
+      item("Names", 55, 55),
+      item("Dept", 355, 55),
+      item("Ops", 355, 95),
+      item("Support", 355, 135),
+      item("Lee", 55, 175),
+      item("Kim", 155, 175),
+    ]);
+    source.rules = [
+      ...[40, 80, 120, 160, 200].map((at) => ({
+        vertical: false,
+        at,
+        start: at === 120 ? 340 : 40,
+        end: 540,
+      })),
+      ...[40, 140, 340, 540].map((at) => ({
+        vertical: true,
+        at,
+        start: at === 140 ? 160 : 40,
+        end: 200,
+      })),
+    ];
+    const document = xml(createWordDocument([source], "reflow"));
+    expect(document).toContain("<w:tblBorders>");
+    expect(document.match(/<w:gridCol w:w="\d+"\/>/g)).toEqual([
+      '<w:gridCol w:w="2160"/>',
+      '<w:gridCol w:w="4320"/>',
+      '<w:gridCol w:w="4320"/>',
+    ]);
+    expect(
+      document.match(
+        /<w:tcW w:w="6480" w:type="dxa"\/><w:gridSpan w:val="2"\/>/g,
+      ),
+    ).toHaveLength(3);
+    expect(document.match(/<w:vMerge w:val="restart"\/>/g)).toHaveLength(1);
+    expect(document.match(/<w:vMerge w:val="continue"\/>/g)).toHaveLength(1);
+    expect(document.match(/<w:tc>/g)).toHaveLength(9);
+    expect(document).not.toMatch(/NaN|Infinity/);
+    for (const run of source.items)
+      expect(document.split(">" + run.text + "</w:t>")).toHaveLength(2);
+    for (const cell of document.match(/<w:tc>.*?<\/w:tc>/g) ?? [])
+      expect(cell).toMatch(/(?:<w:p\/>|<\/w:p>)<\/w:tc>$/);
+  });
+
   it("joins flowing Chinese lines without adding spaces and escapes their XML", () => {
     const document = xml(
       createWordDocument(

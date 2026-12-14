@@ -113,7 +113,7 @@ test("default Word preserves native body, table and illustration from a real Wor
   const source = await readFile(
     new URL("./fixtures/word-generated-report.pdf", import.meta.url),
   );
-  const { archive, structure } = await convertDefault(
+  const { archive, structure, xml } = await convertDefault(
     page,
     source,
     "word-generated-report.pdf",
@@ -127,6 +127,7 @@ test("default Word preserves native body, table and illustration from a real Wor
   );
   expect(structure.text.match(/48291/g)).toHaveLength(1);
   expect(structure.tables).toBe(1);
+  expect(xml).toContain("<w:tblBorders>");
   expect(structure.rows).toBe(4);
   expect(structure.cells).toEqual([
     "项目",
@@ -147,6 +148,102 @@ test("default Word preserves native body, table and illustration from a real Wor
   expect(media(archive)).toHaveLength(1);
   expect(media(archive).some((name) => /page-\d/.test(name))).toBe(false);
   await expect(page.locator(".ocr-score-list li")).toHaveCount(0);
+});
+
+test("default Word keeps a ruled text table editable when borders follow the text", async ({
+  page,
+}) => {
+  const pdf = await PDFDocument.create();
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  const source = pdf.addPage([612, 792]);
+  const text = (value: string, x: number, y: number) =>
+    source.drawText(value, { x, y, size: 12, font });
+  text("Review notes", 48, 730);
+  text("Assignments", 48, 670);
+  text("Status", 410, 670);
+  text("Design", 48, 630);
+  text("Alice", 190, 630);
+  text("In progress", 410, 630);
+  text("Review", 48, 590);
+  text("Bob", 190, 590);
+  text("Carol", 190, 550);
+  text("Ready", 410, 550);
+  text("End of notes", 48, 475);
+  // A merged header, a vertically merged label and one genuinely empty cell.
+  const line = (x: number, y: number, x2: number, y2: number) =>
+    source.drawLine({
+      start: { x, y },
+      end: { x: x2, y: y2 },
+      thickness: 0.75,
+    });
+  for (const y of [695, 655, 615, 575, 535])
+    line(y === 575 ? 180 : 40, y, 560, y);
+  for (const x of [40, 180, 400, 560]) line(x, 535, x, x === 180 ? 655 : 695);
+  const { archive, structure, xml } = await convertDefault(
+    page,
+    await pdf.save(),
+    "ruled-assignments.pdf",
+  );
+  await expect(page.locator(".ocr-score-list li")).toHaveCount(0);
+  expect(structure.paragraphs).toEqual(["Review notes", "End of notes"]);
+  expect(structure.tables).toBe(1);
+  expect(structure.rows).toBe(4);
+  expect(structure.cells).toEqual([
+    "Assignments",
+    "Status",
+    "Design",
+    "Alice",
+    "In progress",
+    "Review",
+    "Bob",
+    "",
+    "",
+    "Carol",
+    "Ready",
+  ]);
+  expect(xml).toContain('<w:gridSpan w:val="2"/>');
+  expect(xml).toContain('<w:vMerge w:val="restart"/>');
+  expect(xml).toContain('<w:vMerge w:val="continue"/>');
+  expect(xml).toContain("<w:tblBorders>");
+  expect(xml.indexOf("Review notes")).toBeLessThan(xml.indexOf("<w:tbl>"));
+  expect(xml.indexOf("</w:tbl>")).toBeLessThan(xml.indexOf("End of notes"));
+  expect(media(archive)).toHaveLength(0);
+});
+
+test("default Word ignores a grid covered before the visible text is drawn", async ({
+  page,
+}) => {
+  const pdf = await PDFDocument.create();
+  const source = pdf.addPage([612, 792]);
+  const font = await pdf.embedFont(StandardFonts.Helvetica);
+  for (const x of [40, 260, 480])
+    source.drawLine({ start: { x, y: 500 }, end: { x, y: 600 } });
+  for (const y of [500, 550, 600])
+    source.drawLine({ start: { x: 40, y }, end: { x: 480, y } });
+  source.drawRectangle({
+    x: 30,
+    y: 490,
+    width: 460,
+    height: 120,
+    color: rgb(1, 1, 1),
+  });
+  const words = ["North", "East", "South", "West"];
+  words.forEach((text, i) =>
+    source.drawText(text, {
+      x: 55 + (i % 2) * 220,
+      y: i < 2 ? 570 : 520,
+      font,
+      size: 12,
+    }),
+  );
+  const { structure } = await convertDefault(
+    page,
+    await pdf.save(),
+    "covered-grid.pdf",
+  );
+  await expect(page.locator(".ocr-score-list li")).toHaveCount(0);
+  expect(structure.tables).toBe(0);
+  for (const word of words) expect(structure.text.split(word)).toHaveLength(2);
 });
 
 async function extractedPageText(page: Page, source: Uint8Array) {

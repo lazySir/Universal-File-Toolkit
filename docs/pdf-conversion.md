@@ -1,14 +1,14 @@
 # PDF conversion implementation
 
-PDF to DOCX defaults to editable body paragraphs, basic native tables and separately inserted pictures, with local recognition when native text cannot be safely reused. Positioned text boxes and appearance preservation remain separate modes. It runs locally and generates a genuine OpenXML ZIP package.
+PDF to DOCX defaults to editable body paragraphs, native tables and separately inserted pictures, with local recognition when native text cannot be safely reused. Positioned text boxes and appearance preservation remain separate modes. It runs locally and generates a genuine OpenXML ZIP package.
 
 ## Approach and references
 
 The page-based separation of text geometry, fonts, images, drawing and output generation was informed by the mature [Artifex pdf2docx project](https://github.com/ArtifexSoftware/pdf2docx), particularly its [converter pipeline](https://github.com/ArtifexSoftware/pdf2docx/blob/master/pdf2docx/converter.py) and [raw-page layout analysis](https://github.com/ArtifexSoftware/pdf2docx/blob/master/pdf2docx/page/RawPage.py). Its Python/PyMuPDF implementation is not bundled or copied into this app. The browser implementation uses the existing PDF.js parser, Canvas renderer and fflate dependency.
 
-Positioned text boxes preserve distinct source columns and table-cell positions without rebuilding semantic paragraphs. This mode trades document reflow for appearance fidelity; its table cells remain text boxes. The separate reflow mode produces body paragraphs and conservative basic native tables. Neither mode produces editable vector graphics.
+Positioned text boxes preserve distinct source columns and table-cell positions without rebuilding semantic paragraphs. Their table borders remain in the background image. Smart and reflow modes produce body paragraphs and can reconstruct ruled tables and aligned numeric tables. None of these modes produces editable vector illustrations.
 
-The new document-block stage and explicit Word table widths were informed by the fixed-version pdf2docx and docx sources recorded in the [GitHub research notes](./pdf-docx-research.md). The TypeScript implementation was written independently; no source from those projects was copied. [Iteration goals](./pdf-docx-roadmap.md) record the separate research, layout, serialization and quality responsibilities.
+The document blocks, edge grouping and explicit Word table widths draw on the fixed-version pdf2docx, pdfplumber and docx sources recorded in the [GitHub research notes](./pdf-docx-research.md). The TypeScript implementation was written independently. [Iteration goals](./pdf-docx-roadmap.md) record the separate research, layout, serialization and quality responsibilities.
 
 ## Data flow
 
@@ -24,11 +24,23 @@ TXT and editable DOCX share geometric line and reading-order recovery. Horizonta
 
 These rules do not infer semantic paragraphs or native tables. Sparse text, sidebars, mixed writing directions, changing column widths and irregular tables remain ambiguous. Short aligned prose can resemble table cells, and a short footer that does not cross the inferred gutter can resemble the last line of a column. Review reading order for complex pages.
 
-## Continuous editing and basic tables
+## Continuous editing and native tables
 
 Smart and reflow modes use recovered reading order to build document blocks before OpenXML serialization. Nearby lines with compatible font size, emphasis and left alignment become a single body paragraph. Larger gaps, indentation and heading changes keep separate paragraphs. Styled fragments remain individual runs within that paragraph. Soft source wraps become spaces for English or join directly between Chinese/Japanese characters; source characters and hyphens are retained. This is conservative geometric inference, not semantic paragraph detection.
 
-Basic tables require at least three nearby rows with two to six cells, stable left or right edges and a column with repeated numeric content. Adjacent font fragments stay within the same cell. Plain aligned prose and two-row numeric samples remain paragraphs. Output explicitly sets table width, grid widths, cell widths and fixed layout. Each cell contains a paragraph; page section properties are kept outside cells. No original borders, merged cells or cross-page table semantics are inferred.
+### Ruled tables
+
+On native-text pages, `pdf-paint-order.ts` collects solid, nonwhite horizontal and vertical strokes, rectangular outlines and narrow filled rectangles, including the short segments used in Word exports. Candidates must be at least 6 displayed points long and at most 2 points thick. The collector skips optional content, uncertain clips and lines extending beyond active rectangular clips. Later fills, images and solid white strokes can invalidate earlier lines whose entire centerline they cover. Partial overpainting and complex compositing remain ambiguous. OCR pages never reuse these source paths.
+
+`ruled-tables.ts` joins collinear segments and snaps coordinates within 0.75 displayed points. It groups intersecting edges, checks the outer frame and requires each divider to be complete or absent between consecutive grid coordinates. Missing dividers can form a rectangular merge. A broken divider, an L-shaped merge, text crossing a border, adjacent prose or a separate picture in the same vertical band prevents that grid from being used. Accepted tables divide the page into reading bands so body text above and below stays in order.
+
+- Each grid needs 2–24 columns and 2–200 rows, at least 10 points per column and 6 points per row. At least three cells must contain text across two or more rows and columns. Populated cells must number at least one quarter of the unmerged grid slots.
+- Each page allows up to 2,048 candidate lines, 16 grids and 1,024 grid slots. The collector also limits comparisons against later covering paints to one million per page. Exceeding those budgets disables ruled reconstruction while text visibility checks continue independently.
+- DOCX uses proportional column widths, simple half-point borders, `w:gridSpan` for horizontal spans and `w:vMerge` for vertical merges. A continuation uses the same columns as its starting cell. Only the starting cell carries the text. Wrapped lines retain styled runs in a flowing paragraph. Blank cells and continuations contain an empty paragraph. A six-point paragraph separates consecutive tables so Word keeps them independent.
+
+### Text-based fallback
+
+Outside accepted grids, table inference requires at least three nearby rows with two to six cells, stable left or right edges and a column with repeated numeric content. Adjacent font fragments stay within the same cell. Plain aligned prose and two-row numeric samples without grid evidence remain paragraphs. Both table paths set table, column and cell widths with fixed layout and keep section breaks outside cells. Scanned grid lines, nested tables, exact source border styling and cross-page table semantics are unsupported.
 
 Reflowed text pages contain no page background, photos or decorative graphics. Their original positions and page counts are not preserved. Page boundaries remain section boundaries, and content may expand onto additional pages. Scanned pages and pages that need a layout fallback remain page images; a wholly scanned reflow conversion also returns images with a warning. The UI explains these differences before conversion and reports affected page numbers afterward. OCR modes keep their existing behavior.
 
@@ -40,9 +52,9 @@ Picture export is bounded to 64 regions per page and shares cumulative pixel and
 
 ## Paint order and covered text
 
-Removing every text draw from the background and then overlaying it can make text that was covered by a later rectangle or image visible again. Editable and reflow conversion now inspect painting order before separating text. When a later filled path or image intersects earlier text, the page retains its original raster with a layout warning. Backgrounds drawn before text and later nonintersecting graphics stay eligible for editing.
+Removing text from a rendered background and overlaying it in Word can expose letters that were subsequently covered. The converter checks drawing order before separating text. When a later path or image may cover earlier text, smart mode recognizes the final visible pixels locally. Positioned and reflow modes keep the page raster and report the affected page number.
 
-The check follows the installed PDF.js operator contract, tracks save/restore and transforms, and bounds text matching and intersection work. Filled paths use conservative bounding rectangles. Stroke-only paths do not include line width, caps or joins in their bounds, so any stroke painted after earlier text is treated as uncertain. Smart mode recognizes those visible pixels; legacy editable/reflow modes retain the page raster. Strokes before text stay eligible for editing. This conservative rule can also route harmless later table borders through OCR; precise stroke geometry remains future work.
+The check follows PDF.js graphics state, transforms and line widths. It uses per-fragment drawing order only when the complete normalized glyph and extraction streams match. Otherwise it checks every text box against paints after the first text event. Filled paths use conservative bounding rectangles. For independent axis-aligned segments and closed rectangles, `pdf-rules.ts` expands each edge for transformed width, hairlines, square caps and right-angle joins. The stroke check pads text bounds by the larger of one point and a quarter of the font size. A border outside that area can leave text editable even when painted last. Combined paints undergo both fill and stroke checks. Unproven later strokes and more than one million text comparisons trigger the conservative fallback.
 
 ### Clipping, optional content and annotation appearances
 
@@ -95,6 +107,10 @@ The language packages declare MIT metadata, while the deployed models have verif
 
 ## Verification
 
+On December 14, 2026 the ruled-table update passed **494 unit tests** across 25 files and **45 Chromium tests**. Type checking, ESLint, formatting, whitespace checks and production build passed. ESLint reported 521 existing Vue template warnings and no errors. The existing large-chunk and mixed `fflate` import warnings remain.
+
+The text-only assignments fixture previously produced six OCR paragraphs. It now exports a four-row, three-column table with a merged heading, a vertically merged label and a blank cell, without OCR. A Chromium-printed Chinese table kept its merged heading under a page clip. A covered grid yielded two paragraphs with all four words exactly once. A thick stroke covering text still triggered recognition. The Word-exported bilingual fixture retained all 12 cells, borders and one inline picture. Microsoft Word reproduced the cell edits after save and reopen and kept two adjacent tables separate. See the [Word validation record](./pdf-docx-word-validation.md) for sample details.
+
 The smart-body continuation on December 12, 2026 passed all **398 unit tests** across 22 files and all **32 Chromium browser tests**. Type checking, ESLint without errors, repository-wide Prettier checking, the whitespace diff check and the production build also passed. ESLint retains 489 existing template-formatting warnings, and the build retains its existing bundle-size and mixed `fflate` import warnings. The final browser output is saved locally under `test-results/full-final`. The real Microsoft Word-exported report keeps its original Chinese and English text without OCR, one native four-row/three-column table and one inline picture. The test fixture records its provenance and SHA-256 in `tests/fixtures/README.md`. Additional browser cases cover generated English/Chinese scans, mixed native/scanned pages, uncertain clipping, hidden layers, invisible white stroke-only text and text completely covered by a later thick stroke.
 
 The report's downloaded DOCX was opened in Microsoft Word 16.0, edited in a body paragraph, saved and reopened. Word retained two pages, one 4 × 3 native table, one inline picture and no floating shapes/text boxes; the inserted edit marker survived. See the [Word validation record](./pdf-docx-word-validation.md) for artifact details. Picture group/mask paths and column placement have independent regression cases. These fixed samples do not establish accuracy for every PDF or OCR input.
@@ -136,7 +152,7 @@ Recognition quality still needs evaluation on skewed pages, faint text, low-reso
 
 ## Further conversion work
 
-- Reconstruct native Word tables and improve paragraph, column and reading-order recovery.
+- Extend table recovery to scans and multi-page layouts and improve paragraph, column and reading-order recovery.
 - Add searchable PDF output with a recognized text layer.
 - Support queued batch conversions while keeping per-task page and memory limits.
 - Maintain realistic quality samples and compare recognition accuracy, retained content and rendering across Word applications.

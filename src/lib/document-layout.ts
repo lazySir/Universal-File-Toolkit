@@ -1,4 +1,5 @@
 import { getTextLines, type TextLine } from "./text-layout";
+import { ruledTables } from "./ruled-tables";
 import type { ConversionPage, PositionedText } from "./word-document";
 
 export interface FlowParagraph {
@@ -6,10 +7,16 @@ export interface FlowParagraph {
   lines: TextLine[];
 }
 
+export interface FlowCell {
+  lines: TextLine[];
+  span: number;
+  merge?: "restart" | "continue";
+}
+
 export interface FlowTable {
   type: "table";
-  /** Rows contain cells, each retaining one source line and its styled fragments. */
-  rows: TextLine[][];
+  rows: FlowCell[][];
+  grid?: { xs: number[]; top: number; bottom: number };
 }
 
 export type FlowBlock = FlowParagraph | FlowTable;
@@ -148,13 +155,35 @@ function continuesParagraph(
 }
 
 /**
- * Build conservative reflow blocks without changing source text or geometry.
- * Tables require at least three aligned rows and repeated numeric evidence.
- * Ambiguous layouts remain paragraphs, preserving their recovered reading order.
+ * Use proven grids as reading-order boundaries before inferring columns.
+ * Each source fragment belongs to exactly one table or surrounding text band.
  */
 export function getEditableBlocks(page: ConversionPage): FlowBlock[] {
-  const lines = getTextLines(page);
-  const cells = lines.map((line) => cellsFor(line, page.width));
+  const tables = ruledTables(page);
+  if (!tables.length) return textBlocks(page.items, page.width);
+  const blocks: FlowBlock[] = [];
+  let start = -Infinity;
+  for (const table of tables) {
+    const { top, bottom } = table.grid;
+    const band = page.items.filter(
+      (item) => item.y >= start && item.y + item.height <= top,
+    );
+    for (const block of textBlocks(band, page.width)) blocks.push(block);
+    blocks.push(table);
+    start = bottom;
+  }
+  for (const block of textBlocks(
+    page.items.filter((item) => item.y >= start),
+    page.width,
+  ))
+    blocks.push(block);
+  return blocks;
+}
+
+/** Unruled tables still require three aligned rows with repeated numeric evidence. */
+function textBlocks(items: PositionedText[], width: number): FlowBlock[] {
+  const lines = getTextLines({ items, width });
+  const cells = lines.map((line) => cellsFor(line, width));
   // A heavily fragmented header can be compared with thousands of rows. Cache
   // its measurements once so those comparisons cannot multiply fragment work.
   const lineMetrics = lines.map(metrics);
@@ -208,7 +237,12 @@ export function getEditableBlocks(page: ConversionPage): FlowBlock[] {
       end += 1;
     const rows = cells.slice(index, end);
     if (rows.length >= 3 && hasNumericColumn(rows)) {
-      result.push({ type: "table", rows });
+      result.push({
+        type: "table",
+        rows: rows.map((row) =>
+          row.map((line) => ({ lines: [line], span: 1 })),
+        ),
+      });
       paragraph = undefined;
     } else {
       for (let row = index; row < end; row += 1) append(lines[row], row, true);

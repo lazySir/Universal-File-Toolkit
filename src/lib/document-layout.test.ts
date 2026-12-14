@@ -27,7 +27,9 @@ const texts = (blocks: FlowBlock[]) =>
     block.type === "paragraph"
       ? block.lines.map((line) => line.items.map((value) => value.text))
       : block.rows.map((row) =>
-          row.map((cell) => cell.items.map((value) => value.text)),
+          row.map((cell) =>
+            cell.lines.flatMap((line) => line.items.map((value) => value.text)),
+          ),
         ),
   );
 
@@ -207,7 +209,9 @@ describe("editable document layout", () => {
     const found = blocks.flatMap((block) =>
       block.type === "paragraph"
         ? block.lines.flatMap((line) => line.items)
-        : block.rows.flatMap((row) => row.flatMap((cell) => cell.items)),
+        : block.rows.flatMap((row) =>
+            row.flatMap((cell) => cell.lines.flatMap((line) => line.items)),
+          ),
     );
     expect(found).toHaveLength(source.length);
     expect(new Set(found.map((value) => value.text)).size).toBe(source.length);
