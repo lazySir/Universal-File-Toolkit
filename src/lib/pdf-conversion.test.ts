@@ -453,7 +453,7 @@ function tableScanFixture() {
     lines: [line("Alpha", 8, 8), line("Beta", 58, 8, 64), line("3", 8, 38)],
   };
   session.recognize.mockResolvedValueOnce(pass);
-  return { ...scan, crop };
+  return { ...scan, crop, pass };
 }
 
 function figureScanFixture(holdEncoding = false) {
@@ -665,6 +665,34 @@ describe("smart scanned table integration", () => {
       expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
     },
   );
+  it("keeps a conflicting name and warns after recognizing a grid with a tiny break", async () => {
+    const { paint, pass, session, crop } = tableScanFixture();
+    paint(27, 35, 1, 1, [255, 255, 255, 255]);
+    pass.text = "Smith";
+    pass.lines[0] = {
+      text: pass.text,
+      confidence: 33,
+      bbox: { x0: 5, x1: 95, y0: 5, y1: 36 },
+    };
+    session.recognize.mockResolvedValueOnce(crop);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const xml = strFromU8(
+      unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+        "word/document.xml"
+      ],
+    );
+    expect(session.recognize).toHaveBeenCalledTimes(2);
+    expect(xml.match(/Smith/g)).toHaveLength(1);
+    expect(xml).not.toContain("Alpha");
+    expect(xml).not.toContain("<w:tbl>");
+    expect(result.warnings).toContainEqual({
+      code: "ocr-table-fallback",
+      pages: [1],
+    });
+  });
   it("keeps the page reading and warns when a separate picture blocks the grid's reading band", async () => {
     const { session, crop } = tableScanFixture();
     session.recognize.mockResolvedValueOnce(crop);

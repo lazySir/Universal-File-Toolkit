@@ -343,7 +343,7 @@ async function scannedTextPdf(
 async function scannedTablePdf(
   browser: Browser,
   chinese: boolean,
-  aside?: string[],
+  { aside, gaps }: { aside?: string[]; gaps?: boolean } = {},
 ) {
   const width = aside ? 2150 : 1500;
   const title = chinese ? "文件处理报告" : "Project report";
@@ -373,6 +373,21 @@ async function scannedTablePdf(
         aside{position:absolute;left:1530px;top:315px;line-height:2}
         </style>${title}<table>${rows.map((row) => `<tr>${row.map((value) => `<td>${value}</td>`).join("")}</tr>`).join("")}</table>Report 48291${aside ? `<aside>${aside.join("<br>")}</aside>` : ""}</html>`);
     await source.evaluate(() => document.fonts.ready);
+    if (gaps) {
+      // Remove two pixels along each of two perpendicular rules, away from the crossing.
+      await source.evaluate(() => {
+        const cell = document.querySelector("tr:nth-child(3) td:nth-child(2)")!;
+        const { left, top, width, height } = cell.getBoundingClientRect();
+        for (const [x, y, w, h] of [
+          [left - 4, top + height / 2, 8, 2],
+          [left + width / 2, top - 4, 2, 8],
+        ]) {
+          const mark = document.createElement("div");
+          mark.style.cssText = `position:absolute;left:${Math.round(x)}px;top:${Math.round(y)}px;width:${w}px;height:${h}px;background:white`;
+          document.body.append(mark);
+        }
+      });
+    }
     screenshot = await source.screenshot({ type: "png" });
   } finally {
     await source.close();
@@ -387,20 +402,24 @@ async function scannedTablePdf(
   return { bytes, title, rows };
 }
 
-for (const language of ["eng", "chi_sim+eng"] as const) {
-  test(`default Word rebuilds an image-only table with a blank cell (${language})`, async ({
+for (const sample of ["en", "zh", "en-gaps", "zh-gaps"]) {
+  const chinese = sample.startsWith("zh");
+  const language = chinese ? "chi_sim+eng" : "eng";
+  const gaps = sample.endsWith("-gaps");
+  test(`default Word rebuilds an image-only table with a blank cell (${language})${gaps ? " and small gaps" : ""}`, async ({
     browser,
     page,
   }) => {
     test.setTimeout(120_000);
-    const chinese = language !== "eng";
-    const { bytes, title, rows } = await scannedTablePdf(browser, chinese);
+    const { bytes, title, rows } = await scannedTablePdf(browser, chinese, {
+      gaps,
+    });
     await page.goto("/tools/pdf-to-word");
     expect(await extractedPageText(page, bytes)).toEqual([""]);
     const { archive, xml, structure } = await convertDefault(
       page,
       bytes,
-      chinese ? "scan-table-zh.pdf" : "scan-table-en.pdf",
+      `scan-table-${sample}.pdf`,
       language,
     );
     expect(structure.tables).toBe(1);
@@ -432,7 +451,9 @@ test("default Word keeps adjacent prose once and flags the scanned table page", 
 }) => {
   test.setTimeout(120_000);
   const note = ["Review notes", "Contact Sam", "Due Friday"];
-  const { bytes, title } = await scannedTablePdf(browser, false, note);
+  const { bytes, title } = await scannedTablePdf(browser, false, {
+    aside: note,
+  });
   await page.goto("/tools/pdf-to-word");
   expect(await extractedPageText(page, bytes)).toEqual([""]);
   const { structure } = await convertDefault(

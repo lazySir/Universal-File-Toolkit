@@ -99,6 +99,69 @@ describe("scanned ruled tables", () => {
       expect(image.data.every((byte, i) => byte === copy[i])).toBe(true);
     },
   );
+  it.each([
+    { thickness: 1, gap: 1, density: 1 },
+    { thickness: 3, gap: 2, density: 2 },
+    { thickness: 4, gap: 3, density: 3 },
+  ])(
+    "recovers isolated paper gaps at $density pixels per point",
+    ({ thickness, gap, density }) => {
+      const { image, grid, ink, rect } = sample(thickness);
+      const page = {
+        width: image.width / density,
+        height: image.height / density,
+      };
+      grid();
+      ink();
+      const intact = findScannedGrid(image, page)!;
+      rect(220, 112, thickness, gap, 255);
+      rect(130, 160, gap, thickness, 255);
+      rect(20, 192, 1, gap, 255);
+      const original = image.data.slice();
+      const scan = findScannedGrid(image, page);
+      expect(scan?.rules).toEqual(intact.rules);
+      expect(scan?.occupied).toEqual(new Set([0, 1, 2]));
+      expect(scan?.pixels.every((v, i) => v === intact.pixels[i])).toBe(true);
+      expect(image.data.every((v, i) => v === original[i])).toBe(true);
+    },
+  );
+  it.each([
+    "more than one point",
+    "more than three pixels",
+    "multiple gaps",
+    "staggered gaps across the stroke",
+    "missing crossing",
+    "partial crossing",
+    "transparent gap",
+    "colored mark",
+    "short stub",
+    "touching glyph",
+    "missing cell divider",
+  ])("does not bridge an ambiguous scan rule with %s", (kind) => {
+    const { image, grid, ink, rect } = sample(2);
+    grid();
+    ink();
+    const page = { ...paper };
+    if (kind === "more than one point") page.height = image.height;
+    if (kind === "more than three pixels") page.width = image.width / 5;
+    if (kind === "missing crossing") rect(220, 160, 2, 2, 255);
+    else if (kind === "partial crossing") rect(220, 160, 1, 1, 255);
+    else if (kind === "staggered gaps across the stroke") {
+      rect(220, 112, 1, 1, 255);
+      rect(221, 120, 1, 1, 255);
+    } else if (kind === "short stub") rect(220, 67, 2, 2, 255);
+    else if (kind === "missing cell divider") rect(220, 62, 2, 98, 255);
+    else if (kind === "more than three pixels") rect(130, 160, 4, 2, 255);
+    else {
+      rect(220, 112, 2, 2, 255);
+      if (kind === "multiple gaps") rect(220, 201, 2, 2, 255);
+      if (kind === "touching glyph") rect(212, 112, 8, 2);
+      const i = (112 * image.width + 220) * 4;
+      if (kind === "transparent gap") image.data[i + 3] = 0;
+      if (kind === "colored mark") image.data[i] = 0;
+    }
+    expect(findScannedGrid(image, page)).toBeUndefined();
+  });
   it("splits a single OCR row into cells and preserves the surrounding text exactly once", () => {
     const { original, scan, image } = fixture();
     const recovered = recoverScanTable(scan, original, cropText())!;
@@ -216,6 +279,120 @@ describe("scanned ruled tables", () => {
     if (kind === "crossing paragraph")
       original.lines.push(box("Above", 40, 50));
     if (kind === "poor confidence") crop.confidence = 37;
+    expect(recoverScanTable(scan, original, crop)).toBeUndefined();
+  });
+  function frameReading() {
+    const { scan, original } = fixture();
+    const frame = {
+      text: "HH\n",
+      confidence: 33,
+      bbox: { x0: 223, x1: 373, y0: 60, y1: 169 },
+    };
+    original.lines[1] = frame;
+    return { scan, original, frame, crop: cropText() };
+  }
+  function markAt(
+    scan: ReturnType<typeof fixture>["scan"],
+    x: number,
+    y: number,
+    red = 0,
+    green = 0,
+    blue = 0,
+  ) {
+    const i = ((y - scan.top) * scan.width + x - scan.left) * 4;
+    scan.pixels.set([red, green, blue, 255], i);
+  }
+  it("accepts a single clear word accounting for all ink inside a misread cell frame", () => {
+    const { scan, original, frame, crop } = frameReading();
+    // The subpixel antialiasing on the last letter extends past the OCR box.
+    markAt(scan, 275, 94, 183, 255, 255);
+    const pixels = scan.pixels.slice();
+    expect(recoverScanTable(scan, original, crop)?.text).toBe(
+      "Heading\n项目\nCount\n3\nFooter",
+    );
+    expect(frame.text).toBe("HH\n");
+    expect(scan.pixels.every((v, i) => v === pixels[i])).toBe(true);
+  });
+  it.each([
+    "number",
+    "name",
+    "name across the row",
+    "reliable first reading",
+    "ordinary word box",
+    "missing side",
+    "missing bottom",
+    "next row",
+    "uncertain word",
+    "uncertain block",
+    "oversized word",
+    "two merged words",
+    "dark stroke beside the word",
+    "detached light stroke",
+    "no word coordinates",
+    "unaccounted ink",
+    "ink below the frame",
+  ])("retains the page reading when a possible frame contains %s", (kind) => {
+    const { scan, original, frame, crop } = frameReading();
+    const row = crop.lines[0];
+    const word = row.words![2];
+    if (kind === "number") frame.text = "88";
+    if (kind === "name") frame.text = "Eve";
+    if (kind === "name across the row") {
+      frame.bbox.x0 = 23;
+      frame.text = "Smith";
+    }
+    if (kind === "reliable first reading") frame.confidence = 86;
+    if (kind === "ordinary word box") frame.bbox = box("HH", 260, 85).bbox;
+    if (kind === "missing side") frame.bbox.x0 = 238;
+    if (kind === "missing bottom") frame.bbox.y1 = 158;
+    if (kind === "next row") frame.bbox.y1 = 235;
+    if (kind === "uncertain word") word.confidence = 84;
+    if (kind === "uncertain block") crop.confidence = 84;
+    if (kind === "oversized word") word.bbox.y1 = 96;
+    if (kind === "two merged words") {
+      word.text = "Co";
+      row.words!.push(box("unt", 272, 25));
+    }
+    if (kind === "no word coordinates") {
+      crop.lines[0] = box(row.words![0].text, 24, 25);
+      crop.lines.push(word);
+    }
+    if (kind === "dark stroke beside the word") markAt(scan, 275, 94);
+    if (kind === "detached light stroke") markAt(scan, 276, 94, 183, 255, 255);
+    if (kind === "unaccounted ink") markAt(scan, 298, 85);
+    if (kind === "ink below the frame") markAt(scan, 298, 166);
+    expect(recoverScanTable(scan, original, crop)).toBeUndefined();
+  });
+  it.each(["HH", "II", "88"])(
+    "keeps a row-wide %s reading when it could be a value in a wide cell",
+    (text) => {
+      const { image, grid, ink, rect } = sample();
+      grid();
+      ink();
+      rect(220, 60, 3, 203, 255);
+      for (const y of [60, 160, 260]) rect(220, y, 3, 3);
+      rect(346, 60, 3, 203);
+      rect(353, 92, 8, 17);
+      const scan = findScannedGrid(image, paper)!;
+      expect(scan).toBeDefined();
+      const crop = pageWith([
+        box("First", 24, 25),
+        box("Last", 240, 25),
+        box("A", 333, 32, 8),
+        box("3", 25, 131),
+      ]);
+      const original = pageWith([box(text, 23, 85, 323, 35)]);
+      expect(recoverScanTable(scan, original, crop)).toBeUndefined();
+    },
+  );
+  it("keeps a row-wide placeholder even if it overlaps two columns", () => {
+    const { scan, original } = fixture();
+    original.lines[1].text = "--";
+    expect(recoverScanTable(scan, original, cropText())).toBeUndefined();
+  });
+  it("bounds repeated pixel checks even when the same candidate is returned many times", () => {
+    const { scan, original, frame, crop } = frameReading();
+    original.lines.push(...Array(250).fill(frame));
     expect(recoverScanTable(scan, original, crop)).toBeUndefined();
   });
   it("can restore a missed character in a cross-column line without discarding the first reading", () => {

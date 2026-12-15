@@ -14,41 +14,95 @@ interface Raster {
   data: Uint8ClampedArray;
 }
 
-// Pixel intervals are half-open. Only straight, uninterrupted rules qualify.
+// Pixel intervals are half-open. The gap covers all missing pixels across the stroke width.
 interface Stroke {
   start: number;
   end: number;
   from: number;
   to: number;
+  gap?: { start: number; end: number };
 }
 
 const MAX_STROKES = 512;
 const MAX_CROP_PIXELS = 4_000_000;
 // Include the gray fringe of thin, antialiased rules at intersections.
 const RULE_MAX = 205;
+const MIN_FLANK = 16;
+const PAPER_MIN = 210;
 
-function strokes(image: Raster, vertical: boolean, check: () => void) {
+function maxGapPixels(pointsPerPixel: number) {
+  // A one-point gap can round just below 3 pixels when taking the reciprocal.
+  return Math.min(3, Math.floor((1 + Number.EPSILON) / pointsPerPixel));
+}
+
+function isRule(data: Uint8ClampedArray, i: number) {
+  return (
+    data[i + 3] === 255 &&
+    data[i] <= RULE_MAX &&
+    data[i + 1] <= RULE_MAX &&
+    data[i + 2] <= RULE_MAX
+  );
+}
+
+// Join a single paper-colored dropout only between two substantial dark runs.
+// Work in the scan's coordinates without changing the image supplied to OCR.
+function paperGap(
+  data: Uint8ClampedArray,
+  index: number,
+  stride: number,
+  limit: number,
+) {
+  for (let size = 1; size <= limit; size++) {
+    if (
+      data[index + 3] !== 255 ||
+      Math.min(data[index], data[index + 1], data[index + 2]) < PAPER_MIN
+    )
+      return 0;
+    index += stride;
+    if (!isRule(data, index)) continue;
+    for (let j = 1; j < MIN_FLANK; j++)
+      if (!isRule(data, index + j * stride)) return 0;
+    return size;
+  }
+  return 0;
+}
+
+function strokes(
+  image: Raster,
+  vertical: boolean,
+  scale: number,
+  check: () => void,
+) {
   const { width, height, data } = image;
   const length = vertical ? height : width;
   const count = vertical ? width : height;
   const stride = vertical ? width * 4 : 4;
   const minimum = Math.max(48, Math.ceil(length / 24));
+  const maxGap = maxGapPixels(scale);
   const result: Stroke[] = [];
   let previous = new Map<number, Stroke>();
   for (let across = 0; across < count; across++) {
     check();
     const current = new Map<number, Stroke>();
     let start = 0;
+    let gap: Stroke["gap"];
     let index = (vertical ? across : across * width) * 4;
     for (let i = 0; i <= length; i++, index += stride) {
-      if (
-        i < length &&
-        data[index + 3] === 255 &&
-        data[index] <= RULE_MAX &&
-        data[index + 1] <= RULE_MAX &&
-        data[index + 2] <= RULE_MAX
-      )
-        continue;
+      if (i < length && isRule(data, index)) continue;
+      if (!gap && i - start >= MIN_FLANK && i + MIN_FLANK < length) {
+        const size = paperGap(
+          data,
+          index,
+          stride,
+          Math.min(maxGap, length - i - MIN_FLANK),
+        );
+        if (size) {
+          gap = { start: i, end: i + size };
+          i += size;
+          index += size * stride;
+          continue;
+        }
+      }
       if (i - start >= minimum) {
         let stroke = previous.get(start);
         if (!stroke || stroke.end !== i) {
@@ -56,8 +110,16 @@ function strokes(image: Raster, vertical: boolean, check: () => void) {
           stroke = { start, end: i, from: across, to: across + 1 };
           result.push(stroke);
         } else stroke.to++;
+        if (gap) {
+          if (!stroke.gap) stroke.gap = gap;
+          else {
+            stroke.gap.start = Math.min(stroke.gap.start, gap.start);
+            stroke.gap.end = Math.max(stroke.gap.end, gap.end);
+          }
+        }
         current.set(start, stroke);
       }
+      gap = undefined;
       start = i + 1;
     }
     previous = current;
@@ -69,11 +131,31 @@ function midpoint(edge: Stroke) {
   return (edge.from + edge.to) / 2;
 }
 
-function validAxis(axis: Stroke[], scale: number, spacing: number) {
+// A crossing needs actual ink in both directions. Never use two inferred
+// segments to create a corner, or join gaps at different points on a thick rule.
+function validGap(
+  gap: NonNullable<Stroke["gap"]>,
+  cross: Stroke[],
+  scale: number,
+) {
+  return (
+    gap.end - gap.start <= maxGapPixels(scale) &&
+    cross.every((edge) => edge.to <= gap.start || edge.from >= gap.end)
+  );
+}
+
+function validAxis(
+  axis: Stroke[],
+  cross: Stroke[],
+  scale: number,
+  along: number,
+  spacing: number,
+) {
   return axis.every(
     (edge, i) =>
       edge.to - edge.from <= 8 &&
       (edge.to - edge.from) * scale <= 2.5 &&
+      (!edge.gap || validGap(edge.gap, cross, along)) &&
       (!i ||
         (edge.from - axis[i - 1].to >= 8 &&
           (midpoint(edge) - midpoint(axis[i - 1])) * scale >= spacing)),
@@ -142,14 +224,14 @@ export function findScannedGrid(
     ![page.width, page.height].every((n) => Number.isFinite(n) && n > 0)
   )
     return;
-  const horizontal = strokes(image, false, check);
-  if (horizontal.length < 3) return;
-  const grid = rectangle(horizontal, strokes(image, true, check));
-  if (!grid) return;
-  const { xs, ys } = grid;
   const sx = page.width / width,
     sy = page.height / height;
-  if (!validAxis(xs, sx, 10) || !validAxis(ys, sy, 6)) return;
+  const horizontal = strokes(image, false, sx, check);
+  if (horizontal.length < 3) return;
+  const grid = rectangle(horizontal, strokes(image, true, sy, check));
+  if (!grid) return;
+  const { xs, ys } = grid;
+  if (!validAxis(xs, ys, sx, sy, 10) || !validAxis(ys, xs, sy, sx, 6)) return;
   const { start: left, end: right } = ys[0];
   const { start: top, end: bottom } = xs[0];
   const w = right - left,
@@ -169,7 +251,8 @@ export function findScannedGrid(
         const start = (y * width + x0) * 4;
         for (let x = x0, i = start; x < x1; x++, i += 4) {
           if (data[i + 3] !== 255) return;
-          if (Math.min(data[i], data[i + 1], data[i + 2]) >= 210) continue;
+          if (Math.min(data[i], data[i + 1], data[i + 2]) >= PAPER_MIN)
+            continue;
           // A dark neighbor could be a glyph joined to the line, or a
           // partial divider too short for the directional run detector.
           if (x === x0 || x === x1 - 1 || y === y0 || y === y1 - 1) return;
@@ -325,6 +408,60 @@ function keepsReading(line: string, nearby: OcrBox[]) {
   return true;
 }
 
+// OCR sometimes reads parallel rules as a short run of identical glyphs.
+const FRAME_MARKS = /^([EFH|])\1{1,3}$/u;
+
+function matchesCellFrame(
+  scan: Scan,
+  frame: OcrBox["bbox"],
+  word: OcrBox,
+  singleWords: Map<number, OcrBox | undefined>,
+) {
+  const { xs, ys, pixels, width, left, top } = scan;
+  const b = word.bbox;
+  const r = interval(ys, b.y0, b.y1),
+    c = interval(xs, b.x0, b.x1);
+  if (word.confidence < 85 || singleWords.get(r * (xs.length - 1) + c) !== word)
+    return false;
+  const { x0, y0, x1, y1 } = frame;
+  const rowHeight = ys[r + 1].from - ys[r].to;
+  // Require both horizontal rules and at least one full side. Allow a small
+  // overshoot into blank paper above or below, checked against the crop below.
+  if (
+    x0 < xs[c].from ||
+    x0 > xs[c].to ||
+    x1 < xs[c + 1].from ||
+    x1 > xs[c + 1].to ||
+    (x0 > xs[c].from && x1 < xs[c + 1].to) ||
+    y0 > ys[r].from ||
+    y1 < ys[r + 1].to ||
+    ys[r].from - y0 > rowHeight / 10 ||
+    y1 - ys[r + 1].to > rowHeight / 10 ||
+    b.y1 - b.y0 > rowHeight / 2 ||
+    b.x1 - b.x0 > (x1 - x0) / 2
+  )
+    return false;
+
+  // Check the entire first-pass box, including overhang into adjacent rows.
+  // A light, one-pixel subpixel fringe must touch a dark stroke inside the word.
+  for (let y = Math.floor(y0); y < y1; y++) {
+    const withinLine = y >= b.y0 && y < b.y1;
+    for (let x = Math.floor(x0); x < x1; x++) {
+      if (withinLine && x >= b.x0 && x < b.x1) continue;
+      const i = ((y - top) * width + x - left) * 4;
+      const red = pixels[i],
+        green = pixels[i + 1],
+        blue = pixels[i + 2];
+      if (Math.min(red, green, blue) >= PAPER_MIN) continue;
+      if (!withinLine || red + green + blue < 3 * PAPER_MIN) return false;
+      if (x === b.x0 - 1 && isRule(pixels, i + 4)) continue;
+      if (x === b.x1 && isRule(pixels, i - 4)) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 /** Split the block OCR by word coordinates, keeping same-cell words in their
  * recognized order. Do not substitute a partial or ambiguous second reading. */
 export function recoverScanTable(
@@ -335,7 +472,8 @@ export function recoverScanTable(
   if (crop.confidence < 70) return;
   const { left, top, width, height, xs, ys, occupied } = scan;
   const columns = xs.length - 1;
-  const filled = new Set<number>();
+  // Keep a unique word box only for cells with exactly one OCR word.
+  const filled = new Map<number, OcrBox | undefined>();
   const cells: OcrBox[] = [];
   for (const line of crop.lines) {
     if (!line.text.trim()) continue;
@@ -354,7 +492,6 @@ export function recoverScanTable(
         c = interval(xs, x0, x1);
       const slot = r * columns + c;
       if (r < 0 || c < 0 || !occupied.has(slot)) return;
-      filled.add(slot);
       const confidence = Math.min(line.confidence, word.confidence);
       if (slot !== previous) {
         cells.push({ text, confidence, bbox: { x0, y0, x1, y1 } });
@@ -372,6 +509,12 @@ export function recoverScanTable(
         box.y0 = Math.min(y0, box.y0);
         box.y1 = Math.max(y1, box.y1);
       }
+      filled.set(
+        slot,
+        !filled.has(slot) && line.words?.length
+          ? cells[cells.length - 1]
+          : undefined,
+      );
       previous = slot;
     }
   }
@@ -379,7 +522,8 @@ export function recoverScanTable(
   const before: OcrBox[] = [],
     after: OcrBox[] = [];
   let comparisons = 0,
-    characters = 0;
+    characters = 0,
+    checkedPixels = 0;
   for (const line of original.lines) {
     if (!line.text.trim()) continue;
     const { x0, x1, y0, y1 } = line.bbox;
@@ -388,21 +532,35 @@ export function recoverScanTable(
     else {
       if (x0 < left || x1 > left + width || y0 < top || y1 > top + height)
         return;
-      // Border artifacts can span an entire row. Never discard a number or
-      // a reading confined to one cell, even at low confidence.
-      if (
-        line.confidence < 70 &&
-        !/\d/u.test(line.text) &&
-        x1 - x0 >= width * 0.9
-      )
-        continue;
       comparisons += cells.length;
       if (comparisons > 200_000) return;
       const nearby = cells.filter(
         ({ bbox: b }) => b.x1 > x0 && b.x0 < x1 && b.y1 > y0 && b.y0 < y1,
       );
       characters += nearby.reduce((sum, cell) => sum + cell.text.length, 0);
-      if (characters > 1_000_000 || !keepsReading(line.text, nearby)) return;
+      if (characters > 1_000_000) return;
+      if (keepsReading(line.text, nearby)) continue;
+      if (line.confidence >= 70 || !FRAME_MARKS.test(line.text.trim())) return;
+      // A wide cell can itself take up 90% of a grid. Require readings in
+      // both outer columns before treating a line as a row-wide artifact.
+      if (
+        x1 - x0 >= width * 0.9 &&
+        interval(ys, y0, y1) >= 0 &&
+        nearby.some(({ bbox }) => bbox.x1 <= xs[1].from) &&
+        nearby.some(({ bbox }) => bbox.x0 >= xs[columns - 1].to)
+      )
+        continue;
+
+      checkedPixels +=
+        (Math.ceil(x1) - Math.floor(x0)) * (Math.ceil(y1) - Math.floor(y0));
+      if (
+        checkedPixels > MAX_CROP_PIXELS ||
+        line.confidence >= 50 ||
+        crop.confidence < 85 ||
+        nearby.length !== 1 ||
+        !matchesCellFrame(scan, line.bbox, nearby[0], filled)
+      )
+        return;
     }
   }
   const lines = [...before, ...cells, ...after];

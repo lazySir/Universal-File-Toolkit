@@ -36,6 +36,15 @@ The 92% score describes the OCR model's confidence for this page. It does not me
 
 </details>
 
+<details>
+<summary>Can I edit a table with small gaps in its borders? Try the English sample</summary>
+
+This [image-only PDF](./docs/examples/scan-table-en-gaps.pdf) has a two-pixel gap in one horizontal line and another in a vertical line. Convert it in the recommended mode with **English** recognition, or open the [original DOCX download](./docs/examples/scan-table-en-gaps.docx). In the Design row, change `Alice` to `Morgan`. In the Testing row, enter `Done` in the empty status cell. The right panel shows a detail from the page Word exported after reopening the edited copy.
+
+![Two magnified gaps in the source grid beside the reopened four-row, three-column Word table with Morgan and Done in the edited cells](./docs/images/table-gaps-en.png)
+
+</details>
+
 ### Choose a Word mode
 
 | What you want to do                      | Mode                                               | What to expect                                                                                                                |
@@ -49,7 +58,7 @@ The 92% score describes the OCR model's confidence for this page. It does not me
 
 **What to check in the output**
 
-- Ruled tables with selectable text can retain blank cells and horizontal or vertical merges. Scans work best with one upright table on light paper and continuous lines. Skew, broken lines, merged cells, and side notes can affect the result.
+- Ruled tables with selectable text can retain blank cells and horizontal or vertical merges. Scans work best with one upright table on light paper. The recommended mode can recover some borders with tiny gaps. Missing intersections, longer breaks, skew, merged cells, and side notes can affect the result.
 - The recommended mode can keep some isolated, multicolored rectangular panels from scans as PNG pictures. Their underlying chart data cannot be edited. Monochrome charts, white backgrounds, or nearby text and tables can cause a figure to be missed.
 - If clipping, layers, or overlapping content make text visibility uncertain, the recommended mode recognizes the rendered page. Keep layout and Easy editing may preserve the page as an image. Check the page numbers in the conversion warnings.
 

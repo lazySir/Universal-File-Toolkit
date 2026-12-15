@@ -149,6 +149,23 @@ Word 重开后图片约为 250 × 140.65 磅，插图标题在图片之前，图
 | `scan-table-report.docx`        | `14709E303581E4CFF2485DCB7E584FAAABE1FFE83C5E073B303D19E857D16DB9` |
 | `scan-table-report-edited.docx` | `E703BFB757920DB043EB01B7047849502862D26DC0C38D4066683D9D25EEB739` |
 
+<a name="scan-gaps"></a>
+
+## 框线有细小断点的中英文扫描表格
+
+两份 PDF 均只含一张 1,500 × 1,100 像素的合成图片。横线与竖线各缺失 2 像素。优化前，两个下载件都没有表格。用推荐模式重新转换后，在 Microsoft Word 16.0（内部版本 16.0.20625）中逐格读取下载件，24 个单元格均与原件相符，包括两处空白。
+
+| 原件与下载件                                                                               | 识别语言        | 第二行第二格   | 第三行第三格  |
+| ------------------------------------------------------------------------------------------ | --------------- | -------------- | ------------- |
+| [中文 PDF](./examples/scan-table-zh-gaps.pdf) · [DOCX](./examples/scan-table-zh-gaps.docx) | 简体中文 + 英文 | 王明 → 赵敏    | 空白 → 已通过 |
+| [英文 PDF](./examples/scan-table-en-gaps.pdf) · [DOCX](./examples/scan-table-en-gaps.docx) | 英文            | Alice → Morgan | 空白 → Done   |
+
+![中文扫描表格的两个断点放大图与 Word 修改后重开的页面局部](./images/table-gaps-zh.png)
+
+![英文样例中的 Design 与 Testing 均在第一列，重开后的表格显示 Morgan 和 Done](./images/table-gaps-en.png)
+
+Word 另存副本后关闭并重开，四处修改都保留。两份文档在编辑前后均为 1 页，各有一张带边框的 4 行 × 3 列原生表格，无图片或浮动形状。由 Word 导出的四份 PDF 均能按顺序提取标题、表格内容和页尾。最后一次完整浏览器回归下载的两个 DOCX 与上表中的验收下载件逐项解包比对，内部文件的路径和内容一致。原件和未修改下载件的校验值见[样例记录](../tests/fixtures/README.md)。
+
 ## 验收边界
 
 以上结果来自固定样例和本机 Word，尚未测试 LibreOffice、其他 Word 版本、手工复杂编辑或长文档排版。`chinese-and-scan` 的第 2 页是测试生成的单色图片页，只验证混合文档的图片页得以保留。上述扫描表格来自清晰的合成图片。实物扫描件、拍照件和复杂图片的识别质量仍需独立评估。

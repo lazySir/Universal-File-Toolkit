@@ -40,9 +40,16 @@ On native-text pages, `pdf-paint-order.ts` collects solid, nonwhite horizontal a
 
 ### Ruled tables on scanned pages
 
-Only smart Word conversion looks for a grid in the final visible raster. `scanned-table.ts` groups uninterrupted dark pixel runs in each direction. It accepts one upright rectangle whose horizontal rules share both endpoints and whose vertical rules span the full height. The grid must meet the row, column, spacing and occupancy checks above. Thick bars, dense fills, marks touching the borders and partial dividers can disqualify a grid. Multiple grids, merged cells in scans, skew and broken lines are outside this path. Pages without a qualifying candidate use ordinary full-page recognition.
+Only smart Word conversion looks for a grid in the final visible raster. `scanned-table.ts` accepts one upright rectangle whose horizontal rules share both endpoints and whose vertical rules span the full height. The grid must meet the row, column, spacing and occupancy checks above. Thick bars, dense fills, marks touching the borders and partial dividers can disqualify a grid. Multiple grids, merged cells in scans and skew remain outside this path. Pages without a qualifying candidate use ordinary full-page recognition.
 
-The full-page reading remains available while the converter checks a second reading. For a table, it copies only cell interiors onto a white crop and reads it as one block. Word boxes must fit inside the detected cells, and their text must account for the corresponding OCR line. Every cell with at least six ink pixels needs recognized content. Empty cells cannot acquire text. These checks cannot prove every character was read. The converter checks overlapping first-pass tokens in order and rejects conflicting numbers. It can ignore a low-confidence nonnumeric artifact spanning at least 90% of the grid width. It also checks the final table geometry against independent pictures before accepting the replacement.
+The detector can join two collinear runs across a single gap on opaque light paper. The gap must span at most three raster pixels **and** at most one PDF point along the rule. Each side needs at least 16 consecutive dark pixels. The same size limit applies to the combined gap across the thickness of the rule. All intersections need visible ink. The detector records geometry without painting over the pixels used for page recognition.
+
+The full-page reading remains available while the converter checks a second reading. For a table, it copies only cell interiors onto a white crop and reads it as one block. Word boxes must fit inside the detected cells, and their text must account for the corresponding OCR line. Every cell with at least six ink pixels needs recognized content. Empty cells cannot acquire text. These checks cannot prove every character was read. The converter checks overlapping first-pass tokens in order and rejects conflicting numbers. It also checks the final table geometry against independent pictures before accepting the replacement.
+
+A short run of identical border-like glyphs can conflict with the table reading. The converter considers only two to four repetitions of `E`, `F`, `H` or a vertical bar. It retains the full-page reading when a conflicting name or number fails the token check. Two cases qualify for a border exception.
+
+- A reading below 70 confidence spans at least 90% of the grid width within one row and overlaps recovered content in both outer columns.
+- A reading below 50 confidence covers both horizontal borders and at least one full side of a single cell. The crop, line and only word in that cell must each score at least 85. The word must fit within half the cell height and half the original box width. Outside that word, the line-free crop must show only paper, including any spill into adjacent rows. A faint one-pixel color fringe touching a dark stroke on either side of the word is allowed. These checks examine at most four million pixels per grid in total.
 
 If recognized prose sits beside the grid, the table cannot occupy a separate reading band. When two aligned side lines have a single unusually large gap, the converter uses its one additional reading on that unoccupied rectangle instead. It adds at most one line, wholly within the gap, with both line and block recognition scores of at least 85. The original lines remain. When a candidate cannot be reconstructed, including after an optional encoding or recognition failure, `ocr-table-fallback` identifies the page. Missing text in the full-page reading can still be missing from the output. Cancellation and timeout stop the job.
 
@@ -124,6 +131,12 @@ The adapter currently sends encoded image bytes, uses LSTM-only recognition (`OE
 The language packages declare MIT metadata, while the deployed models have verified Apache-2.0 provenance. The [third-party notices](../THIRD_PARTY_NOTICES.md) record the fixed upstream model revision, file identifiers and checked-in license texts. Those records cover the named components and are not a complete licensing audit of every component compiled into the WebAssembly core.
 
 ## Verification
+
+### Small gaps in scanned table borders
+
+The [English](./examples/scan-table-en-gaps.pdf) and [Chinese](./examples/scan-table-zh-gaps.pdf) fixtures each differ from an intact 1,500 × 1,100 scan by 16 pixels. Each has two gaps, one per direction. Both previously produced zero tables. The new [English DOCX](./examples/scan-table-en-gaps.docx) and [Chinese DOCX](./examples/scan-table-zh-gaps.docx) each have one four-row, three-column table. All 24 cells, including two blanks, matched the samples. Both titles and footers remained in order. Four edits survived saving and reopening in [Microsoft Word](./pdf-docx-word-validation.md#scan-gaps).
+
+The full run passed **591 unit tests** across 27 files and **53 Chromium tests**. Type checking and the production build passed. ESLint reported 521 existing Vue warnings and no errors. Unit cases cover the one-point boundary at three pixel densities, missing intersections, multiple breaks, color and transparency, stray ink, conflicting text and the pixel budget. The browser cases use generated images and local OCR. They do not measure accuracy on physical scans.
 
 ### December 15, 2026 · Figures on scanned pages
 

@@ -15,3 +15,16 @@ The [editable-body browser test](../pdf-editable-body.spec.ts) renders page 1 of
 | -------------------------------------------------------------- | ------- | ------------------------------------------------------------------ |
 | [scanned-report.pdf](../../docs/examples/scanned-report.pdf)   | 149,389 | `b2cd0b60c7b8dfa4338e91cd1e186662877f8e22e3b710d1a7c40072acee316f` |
 | [scanned-report.docx](../../docs/examples/scanned-report.docx) | 8,723   | `14709e303581e4cff2485dcb7e584faaabe1ffe83c5e073b303d19e857d16db9` |
+
+## Scans with small gaps in the grid
+
+The same browser test renders an upright four-row table in English and Simplified Chinese. Each 1,500 × 1,100 image differs from its intact counterpart by 16 pixels. A two-pixel white gap crosses the four-pixel horizontal rule above the third row's middle cell. A second gap crosses its left border. All intersections remain intact. Run `npx playwright test tests/pdf-editable-body.spec.ts --grep "and small gaps"` to regenerate the two cases and check all cells, the surrounding text and the absence of page pictures.
+
+The PDFs below contain only the synthetic image. The DOCX files are unedited downloads. The third row's last cell is empty in both. The [Word checks](../../docs/pdf-docx-word-validation.md#scan-gaps) use separately saved copies. The checksums identify the linked files. Regenerating the samples can change timestamps.
+
+| File                                                                   | Bytes  | SHA-256                                                            |
+| ---------------------------------------------------------------------- | ------ | ------------------------------------------------------------------ |
+| [scan-table-en-gaps.docx](../../docs/examples/scan-table-en-gaps.docx) | 2,210  | `20879874650ee1dc2e6795c2b6471939cb808df4b2ad6c7999beba76b8c39d81` |
+| [scan-table-en-gaps.pdf](../../docs/examples/scan-table-en-gaps.pdf)   | 32,532 | `4681a2266aeecebba92e67375645ce5954bab17f19f6df6d561612eb497b96cb` |
+| [scan-table-zh-gaps.docx](../../docs/examples/scan-table-zh-gaps.docx) | 2,323  | `0747e9e4f7bc21d944c2984d49e5003a6e876e80ffd149bf68ac925b9312915e` |
+| [scan-table-zh-gaps.pdf](../../docs/examples/scan-table-zh-gaps.pdf)   | 33,587 | `f0880838e28a8ec6ad8f7b180e1c22ec3a0989f597917e780b4db46c094a6492` |
