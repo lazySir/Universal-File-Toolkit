@@ -1,3 +1,4 @@
+import { scannedAmount } from "./scanned-amount";
 import { alignBox, copySkewedCells, skewedGrid } from "./scanned-table-skew";
 import {
   MAX_OCR_CHARACTERS,
@@ -420,7 +421,8 @@ function interval(edges: Stroke[], start: number, end: number) {
 // visible tokens in order, without permitting a changed number (3 -> 38).
 function keepsReading(line: string, nearby: OcrBox[]) {
   const recovered = nearby.map((item) => item.text).join(" ");
-  const numbers = (text: string) => text.match(/[+-]?\d+(?:[.,]\d+)*/gu) ?? [];
+  const numbers = (text: string) =>
+    text.match(/[+−—–-]?\d+(?:[.,]\d+)*/gu) ?? [];
   const earlier = numbers(line);
   if (earlier.length && earlier.join(" ") !== numbers(recovered).join(" "))
     return false;
@@ -432,6 +434,49 @@ function keepsReading(line: string, nearby: OcrBox[]) {
     start = index + token.length;
   }
   return true;
+}
+
+// The row text can still match after a surname or a number moves across a
+// divider. Check the words that fit unambiguously in a single cell together,
+// so a repeated word cannot be explained by the same occurrence twice.
+function checkedLine(
+  scan: Scan,
+  line: OcrPage["lines"][number],
+  nearby: OcrBox[],
+) {
+  if (!line.words?.length) return line.text;
+  const words = line.words.filter((word) => word.text.trim());
+  const raw = words.map((word) => word.text.trim()).join(" ");
+  if (compact(raw) !== compact(line.text)) return;
+  const { xs, ys, skew } = scan;
+  const slot = (box: OcrBox["bbox"]) => {
+    const r = interval(ys, box.y0, box.y1),
+      c = interval(xs, box.x0, box.x1);
+    return r < 0 || c < 0 ? -1 : r * (xs.length - 1) + c;
+  };
+  const groups = new Map<number, { words: OcrBox[]; cells: OcrBox[] }>();
+  // A reordered group or a box straddling a divider cannot be used to
+  // reconstruct decimal punctuation for the whole-line comparison.
+  let ordered = raw === line.text.trim().replace(/\s+/gu, " ");
+  let previous = -1;
+  for (const word of words) {
+    const index = slot(skew ? alignBox(word.bbox, skew) : word.bbox);
+    if (index < 0 || index < previous) ordered = false;
+    if (index < 0) continue;
+    previous = index;
+    const group = groups.get(index);
+    if (group) group.words.push(word);
+    else groups.set(index, { words: [word], cells: [] });
+  }
+  for (const cell of nearby) groups.get(slot(cell.bbox))?.cells.push(cell);
+  const row: string[] = [];
+  for (const { words, cells } of groups.values()) {
+    const text =
+      scannedAmount(words) ?? words.map((word) => word.text.trim()).join(" ");
+    if (!keepsReading(text, cells)) return;
+    row.push(text);
+  }
+  return ordered ? row.join(" ") : line.text;
 }
 
 // OCR sometimes reads parallel rules as a short run of identical glyphs.
@@ -495,7 +540,7 @@ export function recoverScanTable(
   original: OcrPage,
   crop: OcrPage,
 ): OcrPage | undefined {
-  if (crop.confidence < 70) return;
+  if (original.invalidWordLayout || crop.confidence < 70) return;
   const { left, top, width, height, xs, ys, occupied } = scan;
   const columns = xs.length - 1;
   // Keep a unique word box only for cells with exactly one OCR word.
@@ -507,6 +552,12 @@ export function recoverScanTable(
     if (compact(words.map((word) => word.text).join("")) !== compact(line.text))
       return;
     let previous = -1;
+    const cellWords: OcrBox[] = [];
+    function finishCell() {
+      const amount = scannedAmount(cellWords, scan);
+      if (amount) cells[cells.length - 1].text = amount;
+      cellWords.length = 0;
+    }
     for (const word of words) {
       const text = word.text.trim();
       if (!text) continue;
@@ -520,6 +571,7 @@ export function recoverScanTable(
       if (r < 0 || c < 0 || !occupied.has(slot)) return;
       const confidence = Math.min(line.confidence, word.confidence);
       if (slot !== previous) {
+        finishCell();
         cells.push({ text, confidence, bbox: { x0, y0, x1, y1 } });
       } else {
         const cell = cells[cells.length - 1];
@@ -541,8 +593,10 @@ export function recoverScanTable(
           ? cells[cells.length - 1]
           : undefined,
       );
+      cellWords.push(word);
       previous = slot;
     }
+    finishCell();
   }
   if (filled.size !== occupied.size) return;
   const before: OcrBox[] = [],
@@ -568,7 +622,9 @@ export function recoverScanTable(
       );
       characters += nearby.reduce((sum, cell) => sum + cell.text.length, 0);
       if (characters > 1_000_000) return;
-      if (keepsReading(line.text, nearby)) continue;
+      const reading = checkedLine(scan, line, nearby);
+      if (reading === undefined) return;
+      if (keepsReading(reading, nearby)) continue;
       if (
         scan.skew ||
         line.confidence >= 70 ||

@@ -37,6 +37,17 @@ The 92% score describes the OCR model's confidence for this page. It does not me
 </details>
 
 <details>
+<summary>Do reference numbers keep leading zeros? What about negative amounts?</summary>
+
+Convert this [scanned ledger](./docs/examples/scan-ledger-en.pdf) in the recommended mode with **English** recognition, or open the [unedited DOCX](./docs/examples/scan-ledger-en.docx). Check that Alice has reference `00482` and amount `1,250.00`, Bob has `-48.50` in the amount column, and Carol’s amount is blank.
+
+![The original scan beside a reopened Word copy with Alice’s reference changed to 00483, Bob’s amount changed to -42.50 and Carol’s blank filled with 0.00](./docs/images/ledger-en.png)
+
+The cells contain editable text. When readings conflict, filekit keeps the full-page reading and flags the page for review. Check important values against the original. [See the Word checks for both languages](./docs/pdf-docx-word-validation.md#scan-ledger).
+
+</details>
+
+<details>
 <summary>Can I edit a table with small gaps in its borders? Try the English sample</summary>
 
 This [image-only PDF](./docs/examples/scan-table-en-gaps.pdf) has a two-pixel gap in one horizontal line and another in a vertical line. Convert it in the recommended mode with **English** recognition, or open the [original DOCX download](./docs/examples/scan-table-en-gaps.docx). In the Design row, change `Alice` to `Morgan`. In the Testing row, enter `Done` in the empty status cell. The right panel shows a detail from the page Word exported after reopening the edited copy.

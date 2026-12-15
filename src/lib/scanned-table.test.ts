@@ -596,6 +596,247 @@ describe("scanned ruled tables", () => {
   });
 });
 
+describe("amounts split into OCR words", () => {
+  function amount(
+    parts: string[],
+    gap = 7,
+    dash?: { width: number; top?: number; height?: number },
+  ) {
+    const { scan } = fixture();
+    const words = parts.map((text, i) =>
+      box(text, 24 + i * (24 + gap), 25, 24),
+    );
+    const line = {
+      ...box(parts.join(" "), 24, 25, words.at(-1)!.bbox.x1 - 24),
+      words,
+    };
+    const crop = pageWith([line, box("Owner", 240, 25), box("3", 25, 131)]);
+    if (dash) {
+      // Replace the synthetic word's solid block with a dash and the start of a digit.
+      for (let y = 25; y < 48; y++)
+        for (let x = 24; x < 48; x++) {
+          const dy = y - (dash.top ?? 35);
+          const ink =
+            (x < 24 + dash.width && dy >= 0 && dy < (dash.height ?? 2)) ||
+            x >= 43;
+          const i = (y * scan.width + x) * 4;
+          scan.pixels.fill(ink ? 20 : 255, i, i + 3);
+        }
+    }
+    return { scan, crop };
+  }
+  it.each([
+    [["1,", "250.", "00"], "1,250.00"],
+    [["-48.", "50"], "-48.50"],
+    [["+008.", "30"], "+008.30"],
+    [["1.", "250,", "00"], "1.250,00"],
+    [["12", ".", "30"], "12.30"],
+    [["0.", "00"], "0.00"],
+  ] as const)(
+    "assembles a single amount from %j and preserves every digit",
+    (parts, expected) => {
+      const { scan, crop } = amount([...parts]);
+      const before = pageWith([box(expected, 44, 85, 86)]);
+      expect(recoverScanTable(scan, before, crop)?.lines[0].text).toBe(
+        expected,
+      );
+      expect(crop.lines[0].text).toBe(parts.join(" "));
+    },
+  );
+  it.each([
+    [["004", "82"], 7],
+    [["1", "250.00"], 7],
+    [["12.", "30"], 30],
+    [["1,", "2.", "00"], 6],
+    [["A1.", "50"], 4],
+    [["1.", "234"], 4],
+    [["24.", "50", "kg"], 4],
+    [["-", "99.00"], 30],
+    [["09.", "30"], -12],
+  ] as const)("leaves ambiguous spacing in %j alone", (parts, gap) => {
+    const { scan, crop } = amount([...parts], gap);
+    expect(recoverScanTable(scan, pageWith([]), crop)?.lines[0].text).toBe(
+      parts.join(" "),
+    );
+  });
+  it("accepts the same amount split only on the original page and checks its column", () => {
+    const { scan, crop } = amount(["1,250.00"]);
+    const words = [
+      box("1,", 44, 85, 20),
+      box("250.", 72, 85, 34),
+      box("00", 112, 85, 20),
+      box("Owner", 260, 85),
+    ];
+    const original = pageWith([
+      { ...box("1, 250. 00 Owner", 44, 85, 231), words },
+    ]);
+    expect(recoverScanTable(scan, original, crop)?.lines[0].text).toBe(
+      "1,250.00",
+    );
+    const shifted = pageWith([
+      box("1,250.", 24, 25),
+      box("00 Owner", 240, 25),
+      box("3", 25, 131),
+    ]);
+    expect(recoverScanTable(scan, original, shifted)).toBeUndefined();
+    words[2].bbox = box("00", 152, 85).bbox;
+    expect(recoverScanTable(scan, original, crop)).toBeUndefined();
+  });
+  it("keeps a leading zero and the sign when the two passes split the amount differently", () => {
+    const { scan, crop } = amount(["-008.", "30"]);
+    const words = [box("-008", 44, 85, 38), box(".30", 87, 85, 26)];
+    const original = pageWith([{ ...box("-008 .30", 44, 85, 69), words }]);
+    expect(recoverScanTable(scan, original, crop)?.lines[0].text).toBe(
+      "-008.30",
+    );
+    for (const changed of ["008.", "-8.", "+008.", "-009."]) {
+      const { crop: conflict } = amount([changed, "30"]);
+      expect(recoverScanTable(scan, original, conflict)).toBeUndefined();
+    }
+  });
+  it("keeps punctuation apart if it straddles the original column divider", () => {
+    const { scan, crop } = amount(["12.30"]);
+    const words = [
+      box("12.", 177, 85, 39),
+      box("30", 225, 85, 22),
+      box("Owner", 260, 85),
+    ];
+    const original = pageWith([{ ...box("12. 30 Owner", 44, 85, 231), words }]);
+    expect(recoverScanTable(scan, original, crop)).toBeUndefined();
+  });
+  it("does not accept a dash as a positive number when the first pass has no sign", () => {
+    const { scan, crop } = amount(["—48.50"], 7, { width: 19 });
+    expect(
+      recoverScanTable(scan, pageWith([box("48.50", 44, 85, 50)]), crop),
+    ).toBeUndefined();
+  });
+  it("converts a compact leading dash only with a short mid-height stroke", () => {
+    const { scan, crop } = amount(["—48.", "50"], 7, { width: 15 });
+    crop.lines[0].words![0].confidence = 53;
+    const result = recoverScanTable(scan, pageWith([]), crop);
+    expect(result?.lines[0]).toMatchObject({ text: "-48.50", confidence: 53 });
+    expect(crop.lines[0].words![0].text).toBe("—48.");
+    expect(
+      recoverScanTable(scan, pageWith([box("48.50", 44, 85, 80)]), crop),
+    ).toBeUndefined();
+  });
+  it.each([
+    { width: 19 },
+    { width: 15, top: 26 },
+    { width: 15, height: 6 },
+    { width: 6 },
+  ])("leaves an ambiguous leading dash unchanged (%j)", (dash) => {
+    const { scan, crop } = amount(["—48.50"], 7, dash);
+    expect(recoverScanTable(scan, pageWith([]), crop)?.lines[0].text).toBe(
+      "—48.50",
+    );
+  });
+  it("does not turn a dash into a minus in ordinary text or a date", () => {
+    for (const token of ["—48", "—2026-08", "—48.50以上", "48—50.00"]) {
+      const { scan, crop } = amount([token], 7, { width: 15 });
+      expect(recoverScanTable(scan, pageWith([]), crop)?.lines[0].text).toBe(
+        token,
+      );
+    }
+  });
+});
+
+describe("word positions in the original scan", () => {
+  function row(left: string, right: string) {
+    return {
+      ...box(`${left} ${right}`, 44, 85, 260),
+      words: [box(left, 44, 85, 86), box(right, 260, 85, 44)],
+    };
+  }
+  function reading(left: string, right: string) {
+    return pageWith([
+      box(left, 24, 25, 86),
+      box(right, 240, 25, 44),
+      box("3", 25, 131),
+    ]);
+  }
+  it.each([
+    ["Alice Chen", "Li", "Alice", "Chen Li"],
+    ["王明", "李华", "王", "明李华"],
+    ["ID 00482", "Bob", "ID", "00482 Bob"],
+    ["Bob", "-48.50 USD", "Bob -48.50", "USD"],
+    ["3", "3 4", "3 3", "4"],
+    ["7 7", "7", "7", "7 7"],
+  ])(
+    "rejects shifted text even when the row still reads %s | %s",
+    (a, b, c, d) => {
+      const { scan } = fixture();
+      const original = pageWith([row(a, b)]);
+      expect(recoverScanTable(scan, original, reading(c, d))).toBeUndefined();
+    },
+  );
+  it("rejects a shifted name on a tilted page", () => {
+    const { image } = fixture();
+    const scan = findScannedGrid(tilt(image, 1.5), paper, undefined, true)!;
+    const original = pageWith([row("Alice Chen", "Li")]);
+    expect(
+      recoverScanTable(scan, original, reading("Alice", "Chen Li")),
+    ).toBeUndefined();
+    expect(
+      recoverScanTable(scan, original, reading("Alice Chen", "Li")),
+    ).toBeDefined();
+  });
+  it("uses every word from one cell in order, including repeated words", () => {
+    const { scan } = fixture();
+    const first = row("Ann Ann", "Bo");
+    first.words = [box("Ann", 44, 85), box("Ann", 80, 85), box("Bo", 260, 85)];
+    const original = pageWith([first]);
+    expect(
+      recoverScanTable(scan, original, reading("Ann", "Ann Bo")),
+    ).toBeUndefined();
+    expect(
+      recoverScanTable(scan, original, reading("Ann Ann", "Bo")),
+    ).toBeDefined();
+  });
+  it("allows a recovered character in the same cell and preserves missing word metadata", () => {
+    const { scan } = fixture();
+    const first = row("项", "Count");
+    expect(
+      recoverScanTable(scan, pageWith([first]), cropText())?.lines[0].text,
+    ).toBe("项目");
+    expect(
+      recoverScanTable(scan, pageWith([{ ...first, words: [] }]), cropText()),
+    ).toBeDefined();
+  });
+  it("keeps checking clear words when another box crosses a rule", () => {
+    const { scan } = fixture();
+    const first = row("Alice Chen", "Li");
+    first.words[1] = box("Li", 210, 85, 56);
+    expect(
+      recoverScanTable(scan, pageWith([first]), reading("Alice", "Chen Li")),
+    ).toBeUndefined();
+    expect(
+      recoverScanTable(scan, pageWith([first]), reading("Alice Chen", "Li")),
+    ).toBeDefined();
+  });
+  it("does not ignore word data that disagrees with the full line", () => {
+    const { scan } = fixture();
+    const first = row("Alice", "00482");
+    first.words[1].text = "00483";
+    expect(
+      recoverScanTable(scan, pageWith([first]), reading("Alice", "00482")),
+    ).toBeUndefined();
+  });
+  it("does not hide original words behind a low-confidence frame marker", () => {
+    const { scan, original } = fixture();
+    original.lines[1].words = [box("Smith", 44, 85, 35)];
+    expect(recoverScanTable(scan, original, cropText())).toBeUndefined();
+  });
+  it("does not use words from a different original row", () => {
+    const { scan } = fixture();
+    const first = row("Alice", "00482");
+    first.words[0] = box("Alice", 44, 195);
+    expect(
+      recoverScanTable(scan, pageWith([first]), reading("Alice", "00482")),
+    ).toBeUndefined();
+  });
+});
+
 describe("prose beside a scanned grid", () => {
   const note = () =>
     pageWith([

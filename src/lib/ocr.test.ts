@@ -180,7 +180,7 @@ describe("local OCR sessions", () => {
       LocalWorker.instances[0].messages.slice(-2).map((m) => m.payload.options),
     ).toEqual([{ tessedit_pageseg_mode: "6", rectangle }, {}]);
   });
-  it("requests a single block and bounded word boxes only for the table crop", async () => {
+  it("keeps word boxes for grid checks without changing full-page segmentation", async () => {
     const { task } = fixture();
     const local = session(task, "eng");
     const line = LocalWorker.data.blocks[0].paragraphs[0].lines[0];
@@ -197,6 +197,8 @@ describe("local OCR sessions", () => {
       },
     ];
     Object.assign(line, { words });
+    const original = await local.recognize(new Blob(["scan"]), "grid-page");
+    expect(original.lines[0].words).toEqual(words);
     const crop = await local.recognize(new Blob(["grid"]), "table");
     const page = await local.recognize(new Blob(["page"]));
     expect(crop.lines[0].words).toEqual(words);
@@ -204,6 +206,9 @@ describe("local OCR sessions", () => {
     expect(
       LocalWorker.instances[0].messages.slice(-2).map((m) => m.payload.options),
     ).toEqual([{ tessedit_pageseg_mode: "6" }, {}]);
+    expect(LocalWorker.instances[0].messages.at(-3)?.payload.options).toEqual(
+      {},
+    );
   });
   it.each([
     [
@@ -223,6 +228,13 @@ describe("local OCR sessions", () => {
   ] as const)("rejects table crops with %s", async (_, words, code) => {
     const { task } = fixture();
     Object.assign(LocalWorker.data.blocks[0].paragraphs[0].lines[0], { words });
+    const original = await session(task, "eng").recognize(
+      new Blob(["scan"]),
+      "grid-page",
+    );
+    expect(original.lines[0].text).toBe("你好 world");
+    expect(original.invalidWordLayout).toBe(true);
+    expect(original.lines[0].words).toBeUndefined();
     await expect(
       session(task, "eng").recognize(new Blob(["grid"]), "table"),
     ).rejects.toMatchObject({ code });

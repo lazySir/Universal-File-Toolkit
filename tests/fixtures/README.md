@@ -41,3 +41,14 @@ These DOCX downloads still have the original owner in row two and an empty statu
 | [scan-table-en-skew.pdf](../../docs/examples/scan-table-en-skew.pdf)   | 132,196 | `66fa1b238a9ec8a04a0e362b8ef8da47bc94e9dafb34589bb88756e3062a2fb2` |
 | [scan-table-zh-skew.docx](../../docs/examples/scan-table-zh-skew.docx) |   2,331 | `0475fdfebd5fd6f1a946769043e94db367dbe01e097d2beac1b0942cc7195266` |
 | [scan-table-zh-skew.pdf](../../docs/examples/scan-table-zh-skew.pdf)   | 121,004 | `871b280ca5894f2f910ab603bac422d1b736922789f874f8f9dfe5e0b6e56930` |
+
+## Names, reference numbers and signed amounts
+
+The [browser test](../pdf-editable-body.spec.ts) renders one synthetic 1,500 × 1,100 image per language and embeds it in a PDF without a text layer. Run `npx playwright test tests/pdf-editable-body.spec.ts --grep "reference numbers"` to regenerate both files and check the 12 cells on each page. The DOCX downloads are unedited. The [Word checks](../../docs/pdf-docx-word-validation.md#scan-ledger) use separate copies. File timestamps and fonts may differ on another machine.
+
+| File                                                           |  Bytes | SHA-256                                                            |
+| -------------------------------------------------------------- | -----: | ------------------------------------------------------------------ |
+| [scan-ledger-en.docx](../../docs/examples/scan-ledger-en.docx) |  2,229 | `f11a86eca52b1bb3b66462df2c43d46e47cb1cb6f2de529ab6716fa95d9ed4bd` |
+| [scan-ledger-en.pdf](../../docs/examples/scan-ledger-en.pdf)   | 32,154 | `2339f81cfd462ee233d14d3e942a2646b330e49a3c152957b4b8d04a68e05f7c` |
+| [scan-ledger-zh.docx](../../docs/examples/scan-ledger-zh.docx) |  2,315 | `ac8dc045f40cc491ce102b44799a709f598b6ca4bc7af5df4723b6a699ac239f` |
+| [scan-ledger-zh.pdf](../../docs/examples/scan-ledger-zh.pdf)   | 33,207 | `591eaecc99adca8074312c173f86f84faeb9f43ae1cbcba834a6cc75b97c42dc` |

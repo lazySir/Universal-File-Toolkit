@@ -57,7 +57,7 @@ pdf2docx 的 [TablesConstructor.py](https://github.com/ArtifexSoftware/pdf2docx/
 
 **可见框线。** OpenCV 4.12.0 的[方向性形态学示例](https://github.com/opencv/opencv/blob/49486f61fb25722cbcf586b7f4320921d46fb38e/samples/python/tutorial_code/imgProc/morph_lines_detection/morph_lines_detection.py) 分别使用横向和纵向结构元素提取线条，许可为 [Apache-2.0](https://github.com/opencv/opencv/blob/49486f61fb25722cbcf586b7f4320921d46fb38e/LICENSE)。这里用 TypeScript 独立实现两个方向的连续像素扫描，要求各方向的分隔线完整贯通，拒绝接触文字的线条。Word 样例的细边缘带有抗锯齿灰色，按 RGB 各通道上限 160 检查时，交点会短一个像素。将阈值改为 205 后可以识别该网格。只在白底副本中复制各格内部的像素，保留完整原图供整页识别。没有引入 OpenCV 或 Python 运行时。
 
-**识别协议。** 已核对 Tesseract.js 7.0.0 的 [worker 实现](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/index.js)、[块数据导出](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/utils/dump.js)、[识别测试](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/tests/recognize.test.mjs) 和 [Apache-2.0 许可](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/LICENSE.md)。当前 worker 可以按任务保存与恢复识别参数，指定矩形，并返回带词和字符信息的嵌套块。浏览器适配器只在表格裁图时保留并校验词框，整页仍用原设置。失败时释放 worker，避免后续页继承异常状态。未升级依赖或复制上游代码。
+**识别协议。** 已核对 Tesseract.js 7.0.0 的 [worker 实现](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/index.js)、[块数据导出](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/utils/dump.js)、[识别测试](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/tests/recognize.test.mjs) 和 [Apache-2.0 许可](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/LICENSE.md)。当前 worker 可以按任务保存与恢复识别参数，指定矩形，并返回带词和字符信息的嵌套块。最初的浏览器适配器只在表格裁图时保留并校验词框。后续的分列检查扩展到了有候选表格的整页，整页分割设置保持不变。失败时释放 worker，避免后续页继承异常状态。未升级依赖或复制上游代码。
 
 **分区方式对照。** 使用本地模型识别去线后的表格，自动分区（PSM 3）漏掉一项中文状态。稀疏文字（PSM 11）读出了基础样例中的词，但在补充数字样例中漏掉 `3`，在报告中漏掉 `8`。单块模式（PSM 6）在这组样例中保留了行和数字，词框能把同一行拆到不同单元格。最终先用 PSM 3 读取整页，再用一次 PSM 6 读取有网格证据的裁图，避免按单元格逐次调用。核对时保留已读词序，允许「项」补为「项目」，数字冲突时退回整页结果。格内有字迹且读到文字，只能证明该格有识别结果，仍可能漏字。
 
@@ -90,6 +90,12 @@ pdf2docx 的 [TablesConstructor.py](https://github.com/ArtifexSoftware/pdf2docx/
 推荐模式先尝试端正网格。在整页扫描件中没有找到端正网格时，沿两轴每隔 4 像素记录窄线中心，以加权最小二乘拟合共同斜率。仅处理估计倾角绝对值在 0.4° 至 2° 的候选。逐线核对斜率和交点，检查线芯与外缘空白，再按原有预算对表格局部采样。整页文字框映射到校正后的坐标系，旁文和插图在原页上按旋转后的包围盒检查。倾斜表格不使用端正表格的边框误读例外。
 
 第一次测试 150 种角度和线宽组合时有 4 种失败。交点边缘的抗锯齿可能使一次采样变宽，或让一条线分成两段。现在仅在另一方向有对应交点时允许局部变宽，合并校正后边界完全一致的线段，仍逐像素检查贯穿各交点的线芯。复测 150 种组合，网格和空白格位置均正确。这一组仅验证几何结构。文字识别与 Word 编辑另用两份中英文样例检验。
+
+## 扫描明细表的分列与金额
+
+**行文相同也会错列。** 固定输入中，整页识别得到两格 `Alice Chen` 和 `Li`，去线后的结果为 `Alice` 和 `Chen Li`。按行比对会接受这个结果。复核了 Tesseract.js 7.0.0 的[词框定义](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/index.d.ts)、[块输出](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/src/worker-script/utils/dump.js)和[嵌套识别测试](https://github.com/naptha/tesseract.js/blob/42eae669e4b3a66429d8516f078912cc747a89df/tests/recognize.test.mjs)。现有本地引擎已返回整页词框，沿用原有 Apache-2.0 依赖，无需额外识别。仅在有候选网格的页面解析这些词框，按框线把词归到对应格内检查，再核对整行。跨线的词只参加整行检查。词框数据损坏或超限时保留原始行并放弃建表。
+
+**符号和间距。** 在[中文扫描明细](./examples/scan-ledger-zh.pdf)中，去线识别把 `1,250.00` 拆成 `1,`、`250.` 和 `00`，两处间隔各 16 像素。识别出的 `—48.` 置信度只有 53，原图中短横宽 21 像素、高 2 像素，数字高约 31 像素。现在只在同一格同一行内，按标点、字距与两位小数格式合并分段。识别出的前导长横还要核对原图中的笔画长度、厚度、位置和间隔。转换保留原置信度。单测另覆盖长横、普通文字、相隔较远的数字、重复姓名和跨列标点。两次识别若在数字、符号或归属上冲突，会回退到整页结果。详见[编辑与另存检查](./pdf-docx-word-validation.md#scan-ledger)。
 
 ## 持续迭代的完成标准
 

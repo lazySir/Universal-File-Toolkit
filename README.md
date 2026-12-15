@@ -39,6 +39,17 @@ filekit 把 30 个文件工具放在浏览器里。你可以把扫描报告转�
 </details>
 
 <details>
+<summary>编号开头的零、金额里的负号和小数点能保留吗？</summary>
+
+用推荐模式和「简体中文 + 英文」转换这份[扫描明细表](./docs/examples/scan-ledger-zh.pdf)，或打开[未修改的 DOCX](./docs/examples/scan-ledger-zh.docx)。先核对王明的编号 `00482` 和金额 `1,250.00`，再看李华的 `-48.50` 是否仍在金额列。最后一行金额应为空白。
+
+![左侧为扫描原件，右侧是重开后的 Word 副本。王明的编号改为 00483，李华的金额改为 -42.50，张文的空白格填入 0.00](./docs/images/ledger-zh.png)
+
+表格里的编号和金额以文字保存。识别结果有冲突时，工具会保留整页识别的文字，并提示核对相应页。重要数字请对照原件逐格确认。[查看中英文 Word 实测](./docs/pdf-docx-word-validation.md#scan-ledger)
+
+</details>
+
+<details>
 <summary>框线有细小断点，还能逐格编辑吗？查看中文样例</summary>
 
 这张[扫描表格](./docs/examples/scan-table-zh-gaps.pdf)的横线和竖线各断了 2 像素。可以选用推荐模式和「简体中文 + 英文」自行转换，也可以直接打开[转换后的 DOCX](./docs/examples/scan-table-zh-gaps.docx)。把设计负责人从「王明」改为「赵敏」，再在「测试」一行的空白格填上「已通过」。右图是另存并重开后由 Word 导出的页面局部。

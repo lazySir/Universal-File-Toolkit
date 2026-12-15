@@ -17,6 +17,8 @@ export interface OcrPage {
   text: string;
   confidence: number;
   lines: (OcrBox & { words?: OcrBox[] })[];
+  /** The page reading is valid, but the optional grid evidence was unusable. */
+  invalidWordLayout?: boolean;
 }
 
 export class OcrError extends Error {
@@ -399,7 +401,7 @@ export function createOcrSession(
   });
   const recognize = (
     image: Blob,
-    layout: "page" | "table" | OcrRectangle = "page",
+    layout: "page" | "grid-page" | "table" | OcrRectangle = "page",
   ): Promise<OcrPage> => {
     const running = queue.then(async () => {
       try {
@@ -420,7 +422,7 @@ export function createOcrSession(
           {
             image: bytes,
             options:
-              layout === "page"
+              layout === "page" || layout === "grid-page"
                 ? {}
                 : {
                     tessedit_pageseg_mode: "6",
@@ -433,7 +435,20 @@ export function createOcrSession(
           [bytes.buffer],
         );
         assertActive();
-        const page = parsePage(result, layout === "table");
+        let page: OcrPage;
+        try {
+          page = parsePage(
+            result,
+            layout === "table" || layout === "grid-page",
+          );
+        } catch (error) {
+          // Optional first-pass word boxes must never cost us a valid page.
+          // Re-read the same payload without them, not the image.
+          if (layout !== "grid-page" || !(error instanceof OcrError))
+            throw error;
+          page = parsePage(result, false);
+          page.invalidWordLayout = true;
+        }
         assertActive();
         return page;
       } catch (error) {

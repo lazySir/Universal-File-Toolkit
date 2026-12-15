@@ -600,6 +600,66 @@ describe("smart scanned table integration", () => {
     expect(canvases).toHaveLength(2);
     expect(canvases.every((c) => c.width === 0 && c.height === 0)).toBe(true);
   });
+  it("skips the optional crop when original word boxes are invalid", async () => {
+    const { session, pass, canvases } = tableScanFixture();
+    Object.assign(pass, { invalidWordLayout: true });
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const xml = strFromU8(
+      unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+        "word/document.xml"
+      ],
+    );
+    expect(xml).not.toContain("<w:tbl>");
+    expect(xml).toContain("Alpha");
+    expect(result.warnings).toContainEqual({
+      code: "ocr-table-fallback",
+      pages: [1],
+    });
+    expect(session.recognize).toHaveBeenCalledOnce();
+    expect(canvases).toHaveLength(1);
+  });
+  it("keeps the page and flags a name shifted to a neighboring cell", async () => {
+    const { session, pass, crop } = tableScanFixture();
+    const first = pass.lines[0];
+    const words = [
+      { ...first, text: "Alice Chen" },
+      { ...first, text: "Li", bbox: { ...first.bbox, x0: 62, x1: 76 } },
+    ];
+    pass.text = "Alice Chen Li";
+    Object.assign(first, {
+      text: pass.text,
+      words,
+      bbox: { ...first.bbox, x1: 76 },
+    });
+    crop.lines[0].text = "Alice";
+    crop.lines[1].text = "Chen Li";
+    crop.text = "Alice Chen Li\n3";
+    session.recognize.mockResolvedValueOnce(crop);
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const xml = strFromU8(
+      unzipSync(new Uint8Array(await result.outputs[0].blob.arrayBuffer()))[
+        "word/document.xml"
+      ],
+    );
+    expect(xml).not.toContain("<w:tbl>");
+    expect(xml).toContain("Alice Chen Li");
+    expect(result.warnings).toContainEqual({
+      code: "ocr-table-fallback",
+      pages: [1],
+    });
+    expect(session.recognize).toHaveBeenCalledTimes(2);
+    expect(session.recognize).toHaveBeenNthCalledWith(
+      1,
+      expect.any(Blob),
+      "grid-page",
+    );
+  });
   it("keeps deliberate space between widely separated Chinese words in the same cell", async () => {
     const { session, crop } = tableScanFixture();
     const line = crop.lines[1];

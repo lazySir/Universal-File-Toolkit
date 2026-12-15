@@ -834,7 +834,7 @@ export async function convertPdf(
             },
           );
           const pageReading = await task.wait(
-            ocrSession.recognize(rendered.blob),
+            ocrSession.recognize(rendered.blob, grid ? "grid-page" : "page"),
           );
           task.assertCurrent();
           const pageItems = positionOcrText(pageReading, rendered, converted);
@@ -845,7 +845,9 @@ export async function convertPdf(
           const gap = grid && findAsideGap(grid, pageReading, rendered.width);
           const crop = gap
             ? rendered.blob
-            : grid && (await encodeOptionalCrop(grid, task, budget));
+            : grid &&
+              !pageReading.invalidWordLayout &&
+              (await encodeOptionalCrop(grid, task, budget));
           task.assertCurrent();
           if (grid && crop) {
             recognitionStart = 75;

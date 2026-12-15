@@ -347,23 +347,31 @@ async function scannedTablePdf(
     aside,
     gaps,
     skew,
-  }: { aside?: string[]; gaps?: boolean; skew?: number } = {},
+    entries,
+  }: {
+    aside?: string[];
+    gaps?: boolean;
+    skew?: number;
+    entries?: string[][];
+  } = {},
 ) {
   const width = aside ? 2150 : 1500;
   const title = chinese ? "文件处理报告" : "Project report";
-  const rows = chinese
-    ? [
-        ["项目", "负责人", "状态"],
-        ["设计", "王明", "完成"],
-        ["测试", "李华", ""],
-        ["开发", "张文", "进行中"],
-      ]
-    : [
-        ["Project", "Owner", "Status"],
-        ["Design", "Alice", "Ready"],
-        ["Testing", "Bob", ""],
-        ["Support", "Carol", "Open"],
-      ];
+  const rows =
+    entries ??
+    (chinese
+      ? [
+          ["项目", "负责人", "状态"],
+          ["设计", "王明", "完成"],
+          ["测试", "李华", ""],
+          ["开发", "张文", "进行中"],
+        ]
+      : [
+          ["Project", "Owner", "Status"],
+          ["Design", "Alice", "Ready"],
+          ["Testing", "Bob", ""],
+          ["Support", "Carol", "Open"],
+        ]);
   const source = await browser.newPage({
     viewport: { width, height: 1100 },
     deviceScaleFactor: 1,
@@ -530,6 +538,41 @@ for (const sample of ["en", "zh", "en-gaps", "zh-gaps", "en-skew", "zh-skew"]) {
     expect(xml).toContain("<w:tblBorders>");
     expect(media(archive)).toEqual([]);
     await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+  });
+}
+
+for (const chinese of [false, true]) {
+  const language = chinese ? "chi_sim+eng" : "eng";
+  test(`default Word keeps names, reference numbers and signed amounts in their columns (${language})`, async ({
+    browser,
+    page,
+  }) => {
+    test.setTimeout(120_000);
+    const entries = [
+      chinese ? ["姓名", "编号", "金额"] : ["Name", "Reference", "Amount"],
+      [chinese ? "王明" : "Alice", "00482", "1,250.00"],
+      [chinese ? "李华" : "Bob", "00351", "-48.50"],
+      [chinese ? "张文" : "Carol", "00724", ""],
+    ];
+    const { bytes, title } = await scannedTablePdf(browser, chinese, {
+      entries,
+    });
+    await page.goto("/tools/pdf-to-word");
+    expect(await extractedPageText(page, bytes)).toEqual([""]);
+    const { archive, structure } = await convertDefault(
+      page,
+      bytes,
+      `scan-ledger-${chinese ? "zh" : "en"}.pdf`,
+      language,
+    );
+    expect(structure.cells).toEqual(entries.flat());
+    expect(structure.tables).toBe(1);
+    expect(structure.rows).toBe(4);
+    expect(structure.paragraphs).toEqual([title, "Report 48291"]);
+    expect(media(archive)).toEqual([]);
+    await expect(
+      page.locator(".conversion-warning").filter({ hasText: "扫描表格" }),
+    ).toHaveCount(0);
   });
 }
 

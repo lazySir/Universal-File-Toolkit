@@ -50,6 +50,10 @@ Only the table crop is resampled, within the existing four-million-pixel limit. 
 
 The full-page reading remains available while the converter checks a second reading. For a table, it copies only cell interiors onto a white crop and reads it as one block. Word boxes must fit inside the detected cells, and their text must account for the corresponding OCR line. Every cell with at least six ink pixels needs recognized content. Empty cells cannot acquire text. These checks cannot prove every character was read. The converter checks overlapping first-pass tokens in order and rejects conflicting numbers. It also checks the final table geometry against independent pictures before accepting the replacement.
 
+For pages with a candidate grid, the adapter also keeps first-pass word boxes. A word contained in one cell must match text in that cell. The converter checks repeated words in order and compares signed digit strings, including leading zeros. A word that crosses a rule still participates in the line check. If optional word metadata is invalid or exceeds its limit, the adapter reads the existing payload again without the words and skips table substitution. This adds no recognition job.
+
+Some OCR results split `1,250.00` into `1,`, `250.` and `00`. The converter can rejoin a two-decimal amount within one cell line when every break touches punctuation. The boxes must overlap vertically and the gap cannot exceed 55% of the taller box. Both `1,250.00` and `1.250,00` are valid patterns. A leading em dash attached to digits becomes a hyphen-minus only when the crop shows a short, thin, centered stroke followed by a gap and more ink. The converter retains the lowest contributing confidence. Proofread signs and separators, particularly in unusual fonts.
+
 A short run of identical border-like glyphs can conflict with the table reading. The converter considers only two to four repetitions of `E`, `F`, `H` or a vertical bar. It retains the full-page reading when a conflicting name or number fails the token check. Two cases qualify for a border exception.
 
 - A reading below 70 confidence spans at least 90% of the grid width within one row and overlaps recovered content in both outer columns.
@@ -120,7 +124,7 @@ Smart Word conversion permits up to 50 selected pages, of which at most 10 may r
 | Scan grid analysis          | At most 512 strokes per direction and 4,000,000 pixels per crop      |
 | Scan figure analysis        | Up to 8 candidates per page, each at most 35% of the page area       |
 | Table verification          | At most 200,000 box comparisons and 1,000,000 compared characters    |
-| Table word boxes            | At most 10,000 words and 500,000 UTF-16 code units per crop          |
+| Table word boxes            | At most 10,000 words and 500,000 UTF-16 code units per reading       |
 | Recognition result per page | At most 500,000 UTF-16 code units and 10,000 line entries            |
 | UI task deadline            | 300 seconds with OCR enabled; other PDF tasks default to 120 seconds |
 
@@ -130,11 +134,17 @@ OCR results require proofreading against the source, especially numbers, names, 
 
 The current lockfile resolves Tesseract.js and tesseract.js-core to 7.0.0, with the `eng` and `chi_sim` data packages at 1.0.0. The browser uses a small adapter for the Tesseract.js 7.0.0 worker message protocol, following its `src/createWorker.js` and `src/worker/browser/loadImage.js`. It owns the native Worker from construction so cancellation can terminate it while the engine or language data is still loading.
 
-The adapter currently sends encoded image bytes, uses LSTM-only recognition (`OEM` 1), automatic page segmentation (`PSM` 3) for full pages, and explicitly requests both text and block output. The optional reading uses single-block segmentation (`PSM` 6) for that job only. Side-note rectangles use full-page coordinates. Table crops use crop-relative word coordinates, translated back to the page before placement. The adapter validates job identifiers, action names, coordinates, confidence ranges and result sizes, including optional word boxes for table crops. These details are tied to the installed worker version. On an OCR dependency update, compare the upstream protocol, constants, image payload and output shape again; rerun recognition, failed-loading, cancellation and resource-lifetime checks before releasing the new bundle.
+The adapter currently sends encoded image bytes, uses LSTM-only recognition (`OEM` 1), automatic page segmentation (`PSM` 3) for full pages, and explicitly requests both text and block output. The optional reading uses single-block segmentation (`PSM` 6) for that job only. Side-note rectangles use full-page coordinates. Table crops use crop-relative word coordinates, translated back to the page before placement. The adapter validates job identifiers, action names, coordinates, confidence ranges and result sizes, including optional word boxes for candidate pages and table crops. These details are tied to the installed worker version. On an OCR dependency update, compare the upstream protocol, constants, image payload and output shape again; rerun recognition, failed-loading, cancellation and resource-lifetime checks before releasing the new bundle.
 
 The language packages declare MIT metadata, while the deployed models have verified Apache-2.0 provenance. The [third-party notices](../THIRD_PARTY_NOTICES.md) record the fixed upstream model revision, file identifiers and checked-in license texts. Those records cover the named components and are not a complete licensing audit of every component compiled into the WebAssembly core.
 
 ## Verification
+
+### Cell positions and split amounts
+
+The [Chinese ledger](./examples/scan-ledger-zh.pdf) previously produced `1, 250. 00` and `—48. 50`. The [new download](./examples/scan-ledger-zh.docx) contains `1,250.00` and `-48.50`. Both the Chinese and [English](./examples/scan-ledger-en.pdf) cases retained three five-digit references and the blank last amount. [Word reopened both edited copies](./pdf-docx-word-validation.md#scan-ledger) with all six changes intact. A separate simulated conflict moved `Chen` from `Alice Chen` into the cell containing `Li` while preserving the row text. The converter kept the page reading and flagged the page.
+
+The full run passed **658 unit tests** in 27 files and **58 Chromium tests**. Type checking and production build passed. A production run reproduced all seven sample DOCX files entry by entry, with no page errors or requests to other origins. The ledger scans are synthetic. These checks do not establish general OCR accuracy.
 
 ### Slightly tilted scanned tables
 
