@@ -146,6 +146,9 @@ function pdfAssets(): Plugin {
 
 export default defineConfig({
   plugins: [vue(), pdfAssets(), ocrAssets()],
+  // SheetJS is only imported inside a worker. Discovering it on the first
+  // conversion makes the dev server reload and discard the selected file.
+  optimizeDeps: { include: ["xlsx"] },
   worker: { format: "es" },
   server: {
     watch: {
