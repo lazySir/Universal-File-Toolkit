@@ -58,7 +58,11 @@ In the separate **Easy editing** (`reflow`) mode, text pages omit the page backg
 
 Smart mode shares paragraph/table inference with reflow, but also extracts independent image regions. It tracks graphics transforms and Form bounds, merges overlapping image regions, and crops the final visible page raster without filtering covering text or drawing operations. It never embeds raw image objects that could reveal hidden pixels. Crops overlapping native or recognized body text are omitted to avoid duplicate letters; full-page scans with recognized text are not reinserted. If recognition finds no text, an original photo can remain as an inline picture.
 
-Picture export is bounded to 64 regions per page and shares cumulative pixel and encoded-byte budgets with OCR. Canvas allocations are released after completion, failure or cancellation. Complex transparency groups, text clipping, independent vector drawings and illustrations inside a full-page scan are not separately reconstructed. Reflow changes image positions and pagination; it does not preserve original text wrapping around a figure.
+Smart mode can also recover a picture from an image-only scan. The render plan checks for one axis-aligned image covering the displayed page and no text-drawing operations. [The panel detector](../src/lib/scanned-figures.ts) reuses the final, opaque OCR raster. Blank rows separate bands on white paper. A candidate must have clear margins, at least 90% non-paper pixels, and broad runs of saturated ink in at least two color families. Requiring at least half coverage in every row and column rejects thin side marks and neighboring panels separated by a narrow white gutter.
+
+The converter skips a band if it shares any vertical space with the detected grid or a text line in either the full-page or revised reading. It also skips this path when the page has no recognized body text or already has an independent picture. Accepted crops become inline PNGs at their displayed size. This adds no recognition job. Later paint stays visible in the crop. The chart data remains part of the image.
+
+Ordinary picture extraction considers up to 64 regions per page. Scan panels have a separate eight-candidate limit and share the cumulative OCR pixel and encoded-byte budgets. Canvas allocations are released after completion, failure or cancellation. Monochrome plots, white interiors, adjacent captions, skew and complex backgrounds can all lead to omitted figures. The converter does not reconstruct vector geometry. Text reflow can change picture placement and pagination.
 
 ## Paint order and covered text
 
@@ -103,6 +107,7 @@ Smart Word conversion permits up to 50 selected pages, of which at most 10 may r
 | Requested raster density    | At most 216 DPI, or 3 pixels per PDF point                           |
 | Raster allocation per page  | At most 4,096 pixels per dimension and 8,000,000 pixels total        |
 | Scan grid analysis          | At most 512 strokes per direction and 4,000,000 pixels per crop      |
+| Scan figure analysis        | Up to 8 candidates per page, each at most 35% of the page area       |
 | Table verification          | At most 200,000 box comparisons and 1,000,000 compared characters    |
 | Table word boxes            | At most 10,000 words and 500,000 UTF-16 code units per crop          |
 | Recognition result per page | At most 500,000 UTF-16 code units and 10,000 line entries            |
@@ -120,11 +125,23 @@ The language packages declare MIT metadata, while the deployed models have verif
 
 ## Verification
 
+### December 15, 2026 · Figures on scanned pages
+
+The full suite passed **553 unit tests** across 27 files and **51 Chromium tests**. Type checking and the production build passed. ESLint reported no errors and 521 warnings in the Vue source. A separate run that included a local development cache reported eight additional warnings. Vite still warns about large chunks and mixed static and dynamic imports of `fflate`.
+
+The [image-only report](./examples/scanned-report.pdf) previously lost its bar chart. Its [new DOCX](./examples/scanned-report.docx) contains the four-row table, the figure heading, one inline PNG and the caption, in that order. The browser checked the panel background and all three bar colors. A second scan contained two charts. A white rectangle hid one completely, and a black rectangle covered one bar in the other. Only the second chart was exported, with the black paint intact. Unit checks also cover side marks, a narrow gutter, overlapping text and grid bands, excessive candidates, resource limits and cancellation.
+
+Microsoft Word reopened all three edited samples with six cell changes intact. The report retained the 750 × 422 picture. Its RGB pixels matched the source crop in both DOCX files and both PDF exports from Word. The final browser run produced the same ZIP entry contents as the three downloads used for the [Word checks](./pdf-docx-word-validation.md). These results describe the linked fixture and the tested version of Word.
+
+### December 14, 2026 · Scanned tables
+
 The scanned-table update on December 14, 2026 passed **541 unit tests** across 26 files and **49 Chromium tests**. Type checking and the production build passed. ESLint reported no errors and 521 existing Vue warnings. The build still reports large chunks and mixed static and dynamic imports of `fflate`.
 
-The browser verified an empty PDF text layer in all four new scans. The original English and Chinese samples lost most of their table text. The rasterized Word report lost the second character of the first heading (`项目`) and flattened its rows into paragraphs. Each now yields a bordered four-row, three-column Word table. All 36 cells match the fixtures, including two blanks and the amounts `480.00`, `160.00` and `640.00`. Six edits survived a Microsoft Word save and reopen. The report's chart remains absent even though its caption is present. See the [Word validation record](./pdf-docx-word-validation.md).
+The browser verified an empty PDF text layer in all four new scans. The original English and Chinese samples lost most of their table text. The rasterized Word report lost the second character of the first heading (`项目`) and flattened its rows into paragraphs. Each now yields a bordered four-row, three-column Word table. All 36 cells match the fixtures, including two blanks and the amounts `480.00`, `160.00` and `640.00`. Six edits survived a Microsoft Word save and reopen. At this stage the report kept its caption but lost its chart. The December 15 update above recovered the chart for this fixture. See the [Word validation record](./pdf-docx-word-validation.md).
 
 In the fourth sample the page reading missed `Contact Sam` between `Review notes` and `Due Friday`. The extra rectangle reading restored it. All three side lines appear once, in order. This sample produces no ruled table and displays a page 1 warning. Only part of the table text survives the full-page reading. Additional tests cover invalid geometry and words, conflicting numbers, separate pictures, crop failures, progress, cancellation and the unchanged explicit OCR and TXT paths.
+
+### Earlier checks
 
 On December 14, 2026 the ruled-table update passed **494 unit tests** across 25 files and **45 Chromium tests**. Type checking, ESLint, formatting, whitespace checks and production build passed. ESLint reported 521 existing Vue template warnings and no errors. The existing large-chunk and mixed `fflate` import warnings remain.
 
@@ -171,6 +188,7 @@ Recognition quality still needs evaluation on skewed pages, faint text, low-reso
 
 ## Further conversion work
 
+- Evaluate plots on white paper, monochrome figures and captions beside artwork without duplicating recognized text.
 - Extend table recovery to skewed scans, scanned merges and multi-page layouts and improve paragraph, column and reading-order recovery.
 - Add searchable PDF output with a recognized text layer.
 - Support queued batch conversions while keeping per-task page and memory limits.

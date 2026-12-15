@@ -6,3 +6,12 @@ The report contains Chinese and English body paragraphs, wrapped English sentenc
 
 - Size: 232,122 bytes
 - SHA-256: `d68fe2cdd20aa30df2611ee9ec250fe4a93a569605a22be880ef32fb4f82d02a`
+
+## Samples linked from the README
+
+The [editable-body browser test](../pdf-editable-body.spec.ts) renders page 1 of this report at 3× with PDF.js. It embeds the resulting 1,787 × 2,526 PNG as the only image on a new PDF page and verifies that the page has no text layer. The sample DOCX is the original browser download from the recommended Word mode using Simplified Chinese and English OCR. It precedes the edits in the [Word comparison](../../docs/images/scan-to-word-en.png).
+
+| File                                                           | Bytes   | SHA-256                                                            |
+| -------------------------------------------------------------- | ------- | ------------------------------------------------------------------ |
+| [scanned-report.pdf](../../docs/examples/scanned-report.pdf)   | 149,389 | `b2cd0b60c7b8dfa4338e91cd1e186662877f8e22e3b710d1a7c40072acee316f` |
+| [scanned-report.docx](../../docs/examples/scanned-report.docx) | 8,723   | `14709e303581e4cff2485dcb7e584faaabe1ffe83c5e073b303d19e857d16db9` |

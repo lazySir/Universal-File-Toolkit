@@ -19,7 +19,7 @@
 
 ## 可复核产物
 
-完整本地产物位于项目内被忽略的 [`.word-validation-20261212.local`](../.word-validation-20261212.local/) 目录，不纳入生产代码或发布文件：
+完整本地产物位于项目内被忽略的 `.word-validation-20261212.local` 目录，不纳入生产代码或发布文件：
 
 - `manifest.json`：浏览器产物来源与原始副本 SHA-256。
 - `environment.json`：Word 版本、构建号与独立进程记录。
@@ -39,7 +39,7 @@
 
 ## 本轮 P0 可见性保护
 
-另从 `test-results/visibility-green` 复制 `editable` 和 `reflow` 两模式实际下载的 `visibility.docx` 及对应源 PDF 到独立的 [`p0-visibility`](../.word-validation-20261212.local/p0-visibility/) 子目录。独立隐藏 Word 实例打开两份文档并分别导出 PDF，完成后已经退出；用户原有 Word 实例保留。
+另从 `test-results/visibility-green` 复制 `editable` 和 `reflow` 两模式实际下载的 `visibility.docx` 及对应源 PDF 到独立的 `p0-visibility` 子目录。独立隐藏 Word 实例打开两份文档并分别导出 PDF，完成后已经退出；用户原有 Word 实例保留。
 
 每份源 PDF 共 8 页：第 1 页为普通可编辑内容；第 2–7 页依次是部分路径裁剪、全部路径裁剪、偶奇裁剪孔、默认关闭的 OCG、Form BBox 裁剪及白色批注覆盖；第 8 页先设置并恢复裁剪，再绘制正常文字。
 
@@ -65,7 +65,7 @@
 
 ## 默认正文与插图模式验收
 
-2026-12-12 使用当前 smart 模式转换 `tests/fixtures/word-generated-report.pdf` 后，将实际浏览器下载的 DOCX 复制到 [`.editable-validation.local/smart-word-final`](../.editable-validation.local/smart-word-final/) 中，用独立隐藏 Word 进程打开；该进程完成后退出。以下结果来自本机 Word 16.0，Build 16.0.20625。
+2026-12-12 使用当前 smart 模式转换 `tests/fixtures/word-generated-report.pdf` 后，将实际浏览器下载的 DOCX 复制到 `.editable-validation.local/smart-word-final` 中，用独立隐藏 Word 进程打开；该进程完成后退出。以下结果来自本机 Word 16.0，Build 16.0.20625。
 
 | 检查         | 实际结果                                                                   |
 | ------------ | -------------------------------------------------------------------------- |
@@ -107,7 +107,7 @@
 | `scan-table-zh.docx`     | 第 2 行第 2 列「王明」改为「赵敏」，第 3 行第 3 列由空白填入「已通过」                        | 214.95 / 157.30 / 157.35 |
 | `scan-table-report.docx` | 第 2 行和第 4 行的金额分别从 `480.00`、`640.00` 改为 `490.00`、`650.00`，第 3 行仍为 `160.00` | 174.25 / 174.70 / 174.70 |
 
-三份下载件的 36 个单元格与样例一致，6 处修改全部保留。原件与重开件均为 1 页、1 张有边框的 4 行 × 3 列原生表格、12 个单元格，没有浮动或行内图片。Word 导出的六份 PDF 用 PyMuPDF 检查，均为一页，未发现嵌入图片，预期的非空单元格文字均可提取。对比预览中，填入空白格的文字与同行字号相近。报告正文重排，图注仍在，图中的柱状图缺失。
+三份下载件的 36 个单元格与样例一致，6 处修改全部保留。原件与重开件均为 1 页、1 张有边框的 4 行 × 3 列原生表格、12 个单元格，没有浮动或行内图片。Word 导出的六份 PDF 用 PyMuPDF 检查，均为一页，未发现嵌入图片，预期的非空单元格文字均可提取。对比预览中，填入空白格的文字与同行字号相近。这一轮的报告正文重排，保留了图注，但缺少柱状图。下一节记录了同一份扫描样例恢复插图后的复测结果。
 
 以下 SHA-256 对应本轮下载件和实际另存的编辑副本。原始扫描 PDF、DOCX、Word 导出 PDF、对照预览和 `word-checks.json` 保存在本机忽略目录 `.scan-validation.local/`。带旁文的第四份样例只做浏览器回退验证，不计入这三份 Word 编辑检查。
 
@@ -119,6 +119,35 @@
 | `scan-table-zh-edited.docx`     | `76C54D611EECF25B90D6743759CEF4790C9F63DB8C10BD7B69A9F84C5C513142` |
 | `scan-table-report.docx`        | `4414BEE66724E36CCE519F86BB43E92506BB833E655ABE7987FDBD9A651125CD` |
 | `scan-table-report-edited.docx` | `3C8E76B00740D8EAD56C46150961E7E395D8CBDDABA4F3579644E3A4D86E78AC` |
+
+## 2026-12-15 扫描表格与独立插图的编辑、保存和对照
+
+用 Microsoft Word 16.0（内部版本 16.0.20625）打开 Chromium 下载的三份 DOCX，分别导出 PDF，修改表格后另存为副本，关闭再重开，核对单元格并再次导出 PDF。三份文档重开后均为一页，各有一张带边框的 4 行 × 3 列原生表格。下载时 36 个单元格的内容均与预期一致，包含 2 处空白。
+
+| 样例       | 另存并重开后核对的两处修改                                               | 插图检查                   |
+| ---------- | ------------------------------------------------------------------------ | -------------------------- |
+| 英文扫描表 | `Alice` 改为 `Morgan`，空白格填入 `Done`                                 | 无图片                     |
+| 中文扫描表 | `王明` 改为 `赵敏`，空白格填入 `已通过`                                  | 无图片                     |
+| 中英文报告 | `480.00` 改为 `490.00`，`640.00` 改为 `650.00`，中间的 `160.00` 保持原值 | 1 张行内图片，0 个浮动形状 |
+
+[扫描版 PDF](./examples/scanned-report.pdf) · [修改前的 DOCX](./examples/scanned-report.docx) · [带文字层的双页报告](../tests/fixtures/word-generated-report.pdf)
+
+![左侧为扫描原件，右侧为 Word 保存并重新打开后导出的页面局部，标注了两处金额变动](./images/scan-to-word-zh.png)
+
+扫描原图为 1,787 × 2,526 像素。以左上角为原点，取横坐标 `[270, 1020)`、纵坐标 `[1300, 1722)`，得到 750 × 422 像素的柱状图。分别提取下载件、另存副本和 Word 两次导出 PDF 内的图片并转为 RGB。用 Pillow 的 `ImageChops.difference` 与原图裁剪区域逐像素比较，四次检查均未发现差异。此处比较的是嵌入的图像数据，整页的段落间距和表格高度仍有变化。
+
+Word 重开后图片约为 250 × 140.65 磅，插图标题在图片之前，图注在图片之后。表格文字可从两次导出的 PDF 中读取。最后一次完整 Chromium 回归下载的三份 DOCX 与本次验收下载件逐项解包比对，ZIP 内每个文件的路径和内容一致。
+
+以下 SHA-256 对应本轮 Word 验收的原始下载件与另存副本。仓库提供报告的原始下载件，其余验收副本仅在本机保存。
+
+| 文件                            | SHA-256                                                            |
+| ------------------------------- | ------------------------------------------------------------------ |
+| `scan-table-en.docx`            | `A55B805ED4C3993B8289AEDB198DF7376577559B41E9E46418F3282D148D782B` |
+| `scan-table-en-edited.docx`     | `11010B323C656935AC703357805F0B181CCDB9AA67F2D6C763A0E8FF826D8100` |
+| `scan-table-zh.docx`            | `864500A9B0ED684F76A27725686853B42C65C66C595F49149F03EE3B8502BE3F` |
+| `scan-table-zh-edited.docx`     | `713774A69F1FC32819B4119836448732770BFF002D07EC3C909F41F57001E99A` |
+| `scan-table-report.docx`        | `14709E303581E4CFF2485DCB7E584FAAABE1FFE83C5E073B303D19E857D16DB9` |
+| `scan-table-report-edited.docx` | `E703BFB757920DB043EB01B7047849502862D26DC0C38D4066683D9D25EEB739` |
 
 ## 验收边界
 
