@@ -131,7 +131,7 @@ const labels = computed(() =>
           "These scores describe the recognition model's confidence, not the percentage of correct text. Check every page against the original.",
         recognizing: "Recognizing page",
         smartHint:
-          "Creates editable Word paragraphs, tables and inline pictures. Bordered tables with selectable text can keep blank and merged cells. Local OCR can also recover a single upright grid with clear, continuous lines on a scan. Pictures inside scans may be omitted. Layout and page count may change.",
+          "Creates editable Word paragraphs, tables and inline pictures. Bordered tables with selectable text can keep blank and merged cells. On scans, local OCR can recover one upright table with continuous borders. Some isolated color charts are kept as pictures. Check for missing figures and changes in pagination.",
         smartRangesHint:
           "Optional: 1-3, 5. Leave blank for all pages. Up to 50 pages; at most 10 pages that need recognition per conversion.",
         smartOcrLocalHint:
@@ -244,7 +244,7 @@ const labels = computed(() =>
           "分数表示识别模型的置信程度，不代表文字正确的百分比，请逐页对照原文校对。",
         recognizing: "正在识别页面",
         smartHint:
-          "优先使用 PDF 原文生成可编辑的 Word 正文和表格，并插入可单独提取的图片。原文表格可保留空白格和合并单元格。扫描页会在本机识别文字，也可尝试还原单张端正、框线完整的规则表格。扫描图内的插图可能省略，版式和页数可能改变。",
+          "优先使用 PDF 原文生成可编辑的 Word 正文和表格，并插入可单独提取的图片。原文表格可保留空白格和合并单元格。扫描页在本机识别，可尝试还原单张端正、框线完整的规则表格，并把部分独立的彩色图表保留为图片。请检查是否漏图，版式和页数可能改变。",
         smartRangesHint:
           "可选，例如 1-3, 5。留空转换全部页面。每次最多 50 页，其中需要识别文字的页面最多 10 页。",
         smartOcrLocalHint:

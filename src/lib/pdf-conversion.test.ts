@@ -5,14 +5,14 @@ import type {
   PDFOperatorList,
 } from "pdfjs-dist/types/src/display/api";
 import { unzipSync, strFromU8 } from "fflate";
-import { createPdfTaskManager } from "./pdf-runtime";
+import { createPdfTaskManager, PDF_RENDER_LIMITS } from "./pdf-runtime";
 import { OcrError } from "./ocr";
 import * as pictures from "./pdf-pictures";
 import {
   convertPdf,
   extractPdfText,
   positionOcrText,
-  getOcrRenderScale,
+  getOcrRenderPlan,
   selectConversionPages,
 } from "./pdf-conversion";
 
@@ -455,6 +455,112 @@ function tableScanFixture() {
   session.recognize.mockResolvedValueOnce(pass);
   return { ...scan, crop };
 }
+
+function figureScanFixture(holdEncoding = false) {
+  const scan = scanLayoutFixture(false, holdEncoding);
+  const { original, paint, session } = scan;
+  original.fill(255);
+  paint(10, 30, 60, 30, [239, 246, 255, 255]);
+  paint(14, 40, 12, 16, [25, 50, 200, 255]);
+  paint(39, 35, 12, 21, [230, 145, 10, 255]);
+  session.recognize.mockResolvedValue({
+    text: "Header",
+    confidence: 95,
+    lines: [
+      {
+        text: "Header",
+        confidence: 95,
+        bbox: { x0: 10, y0: 4, x1: 45, y1: 14 },
+      },
+    ],
+  });
+  return scan;
+}
+
+describe("smart scanned figure integration", () => {
+  it("uses one render and one reading for an isolated chart beside other page content", async () => {
+    const { session, source, canvases } = figureScanFixture();
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    const xml = strFromU8(archive["word/document.xml"]);
+    expect(xml.match(/<wp:inline/g)).toHaveLength(1);
+    expect(xml.indexOf("<wp:inline")).toBeGreaterThan(xml.indexOf("Header"));
+    expect(xml).toContain('cx="762000" cy="381000"');
+    expect(source.pages[0].render).toHaveBeenCalledTimes(1);
+    expect(session.recognize).toHaveBeenCalledTimes(1);
+    expect(canvases.every((c) => !c.width && !c.height)).toBe(true);
+  });
+  it("skips a chart sharing a reading band with OCR text", async () => {
+    const { session, canvases } = figureScanFixture();
+    session.recognize.mockResolvedValue({
+      text: "Caption",
+      confidence: 93,
+      lines: [
+        {
+          text: "Caption",
+          confidence: 93,
+          bbox: { x0: 20, y0: 28, x1: 60, y1: 42 },
+        },
+      ],
+    });
+    const result = await convertPdf(file(), {
+      kind: "word",
+      task: start().start(),
+    });
+    const archive = unzipSync(
+      new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+    );
+    expect(strFromU8(archive["word/document.xml"])).not.toContain("<wp:inline");
+    expect(canvases).toHaveLength(1);
+  });
+  it.each(["pixels", "bytes"])(
+    "keeps the editable body when a picture would exceed the %s budget",
+    async (limit) => {
+      const { canvases, original } = figureScanFixture();
+      const key =
+        limit === "pixels" ? "maxTotalExportPixels" : "maxExportBytes";
+      const previous = PDF_RENDER_LIMITS[key];
+      try {
+        Object.assign(PDF_RENDER_LIMITS, {
+          [key]: limit === "pixels" ? original.length / 4 : original.length + 1,
+        });
+        const result = await convertPdf(file(), {
+          kind: "word",
+          task: start().start(),
+        });
+        const archive = unzipSync(
+          new Uint8Array(await result.outputs[0].blob.arrayBuffer()),
+        );
+        const xml = strFromU8(archive["word/document.xml"]);
+        expect(xml).toContain("Header");
+        expect(xml).not.toContain("<wp:inline");
+        expect(canvases).toHaveLength(limit === "pixels" ? 1 : 2);
+        expect(canvases.every((c) => !c.width && !c.height)).toBe(true);
+      } finally {
+        Object.assign(PDF_RENDER_LIMITS, { [key]: previous });
+      }
+    },
+  );
+  it("releases the picture canvas if cancelled during PNG encoding", async () => {
+    const { session, pendingEncoding, canvases } = figureScanFixture(true);
+    const manager = start();
+    const result = convertPdf(file(), { kind: "word", task: manager.start() });
+    const assertion = expect(result).rejects.toMatchObject({
+      name: "AbortError",
+    });
+    await vi.waitFor(() => expect(pendingEncoding()).toBeTypeOf("function"));
+    manager.cancel();
+    await assertion;
+    pendingEncoding()!();
+    expect(canvases.every((c) => !c.width && !c.height)).toBe(true);
+    expect(session.dispose).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("smart scanned table integration", () => {
   it("counts a crop as part of its original page, keeps its warnings and frees the two canvases", async () => {
@@ -1326,41 +1432,52 @@ describe("PDF scan raster resolution", () => {
     };
   }
   it("keeps a full-page scan at native resolution and caps high-resolution scans", () => {
-    expect(getOcrRenderScale(scan(1200, 900), viewport, OPS)).toBe(2);
-    expect(getOcrRenderScale(scan(3600, 2700), viewport, OPS)).toBe(3);
+    expect(getOcrRenderPlan(scan(1200, 900), viewport, OPS)).toEqual({
+      scale: 2,
+      fullPageScan: true,
+    });
+    expect(getOcrRenderPlan(scan(3600, 2700), viewport, OPS)).toEqual({
+      scale: 3,
+      fullPageScan: true,
+    });
   });
   it("resolves rotated pages and nested transform stacks without interpolating scans", () => {
     expect(
-      getOcrRenderScale(
+      getOcrRenderPlan(
         scan(1200, 900),
         { width: 450, height: 600, transform: [0, 1, 1, 0, 0, 0] },
         OPS,
       ),
-    ).toBe(2);
+    ).toEqual({ scale: 2, fullPageScan: true });
     const operators = scan(1200, 900, [1, 0, 0, 1, 0, 0]);
     operators.fnArray.splice(2, 0, OPS.save, OPS.transform);
     operators.argsArray.splice(2, 0, [], [600, 0, 0, 450, 0, 0]);
-    expect(getOcrRenderScale(operators, viewport, OPS)).toBe(2);
+    expect(getOcrRenderPlan(operators, viewport, OPS)).toEqual({
+      scale: 2,
+      fullPageScan: true,
+    });
   });
   it("keeps the default for partial, skewed, multiple-image and text pages", () => {
     expect(
-      getOcrRenderScale(scan(1200, 900, [300, 0, 0, 225, 0, 0]), viewport, OPS),
-    ).toBe(3);
+      getOcrRenderPlan(scan(1200, 900, [300, 0, 0, 225, 0, 0]), viewport, OPS),
+    ).toEqual({ scale: 3, fullPageScan: false });
     expect(
-      getOcrRenderScale(
-        scan(1200, 900, [600, 0, 10, 450, 0, 0]),
-        viewport,
-        OPS,
-      ),
-    ).toBe(3);
+      getOcrRenderPlan(scan(1200, 900, [600, 0, 10, 450, 0, 0]), viewport, OPS),
+    ).toEqual({ scale: 3, fullPageScan: false });
     const multiple = scan(1200, 900);
     multiple.fnArray.push(OPS.paintImageXObject);
     multiple.argsArray.push(["second", 100, 100]);
-    expect(getOcrRenderScale(multiple, viewport, OPS)).toBe(3);
+    expect(getOcrRenderPlan(multiple, viewport, OPS)).toEqual({
+      scale: 3,
+      fullPageScan: false,
+    });
     const text = scan(1200, 900);
     text.fnArray.push(OPS.showText);
     text.argsArray.push([]);
-    expect(getOcrRenderScale(text, viewport, OPS)).toBe(3);
+    expect(getOcrRenderPlan(text, viewport, OPS)).toEqual({
+      scale: 3,
+      fullPageScan: false,
+    });
   });
 });
 

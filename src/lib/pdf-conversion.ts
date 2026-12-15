@@ -15,11 +15,17 @@ import {
 } from "./pdf-runtime";
 import type { PdfTask } from "./pdf-runtime";
 import { createWordDocument, pagesToText } from "./word-document";
-import type { ConversionPage, PositionedText, WordMode } from "./word-document";
+import type {
+  ConversionPage,
+  ConversionPicture,
+  PositionedText,
+  WordMode,
+} from "./word-document";
 import { collectPdfTextStyles, matchPdfTextColors } from "./pdf-text-style";
 import { createOcrSession, OcrError } from "./ocr";
-import type { OcrLanguage, OcrPage } from "./ocr";
+import type { OcrLanguage, OcrPage, OcrRectangle } from "./ocr";
 import { cleanOcrBackground } from "./ocr-background";
+import { findScannedFigures } from "./scanned-figures";
 import { ruledTables } from "./ruled-tables";
 import {
   findAsideGap,
@@ -47,11 +53,12 @@ type OcrOperators = {
 };
 
 /** Avoid interpolation artifacts when a scan is already a single full-page raster. */
-export function getOcrRenderScale(
+export function getOcrRenderPlan(
   operators: PDFOperatorList,
   viewport: { width: number; height: number; transform: number[] },
   ops: OcrOperators,
-): number {
+) {
+  const fallback = { scale: 3, fullPageScan: false };
   const textOps = new Set([
     ops.showText,
     ops.showSpacedText,
@@ -62,7 +69,7 @@ export function getOcrRenderScale(
     operators.fnArray.some((op) => textOps.has(op)) ||
     operators.fnArray.filter((op) => op === ops.paintImageXObject).length !== 1
   )
-    return 3;
+    return fallback;
   let matrix = [1, 0, 0, 1, 0, 0];
   const stack: number[][] = [];
   const multiply = (a: number[], b: number[]) => [
@@ -78,7 +85,7 @@ export function getOcrRenderScale(
     if (op === ops.save) stack.push([...matrix]);
     else if (op === ops.restore) {
       const saved = stack.pop();
-      if (!saved) return 3;
+      if (!saved) return fallback;
       matrix = saved;
     } else if (op === ops.transform) {
       const args: unknown = operators.argsArray[index];
@@ -87,7 +94,7 @@ export function getOcrRenderScale(
         args.length !== 6 ||
         !args.every(Number.isFinite)
       )
-        return 3;
+        return fallback;
       matrix = multiply(matrix, args as number[]);
     } else if (op === ops.paintImageXObject) {
       const args: unknown = operators.argsArray[index];
@@ -97,7 +104,7 @@ export function getOcrRenderScale(
           (n) => typeof n === "number" && Number.isFinite(n) && n > 0,
         )
       )
-        return 3;
+        return fallback;
       const image = multiply(viewport.transform, matrix);
       // Only axis-aligned, whole-page images qualify; partial images retain the default.
       const corners = [
@@ -123,14 +130,16 @@ export function getOcrRenderScale(
         Math.abs(right - viewport.width) > 0.1 ||
         Math.abs(bottom - viewport.height) > 0.1
       )
-        return 3;
+        return fallback;
       const horizontal = Math.hypot(image[0], image[1]);
       const vertical = Math.hypot(image[2], image[3]);
       const scale = Math.min(3, args[1] / horizontal, args[2] / vertical);
-      return Number.isFinite(scale) && scale > 0 ? scale : 3;
+      return Number.isFinite(scale) && scale > 0
+        ? { scale, fullPageScan: true }
+        : fallback;
     }
   }
-  return 3;
+  return fallback;
 }
 
 export interface PdfConversionOptions {
@@ -485,16 +494,20 @@ async function encodeOcrPixels(
   image: ImageData,
   task: PdfTask,
   budget: { bytes: number },
+  crop?: OcrRectangle,
 ): Promise<Blob> {
   task.assertCurrent();
   const canvas = document.createElement("canvas");
-  canvas.width = image.width;
-  canvas.height = image.height;
+  canvas.width = crop?.width ?? image.width;
+  canvas.height = crop?.height ?? image.height;
   try {
     const context = canvas.getContext("2d");
     if (!context)
       throw new Error("Canvas conversion is unavailable in this browser.");
-    context.putImageData(image, 0, 0);
+    if (crop) {
+      const { left, top, width, height } = crop;
+      context.putImageData(image, -left, -top, left, top, width, height);
+    } else context.putImageData(image, 0, 0);
     return await encodeCanvas(canvas, task, "png", budget);
   } finally {
     canvas.width = 0;
@@ -502,14 +515,16 @@ async function encodeOcrPixels(
   }
 }
 
-/** A second, cropped reading is optional. Failure to encode a temporary image
+/** Scan enhancements are optional. Failure to encode a crop
  * must not invalidate the original page or spend an unbounded byte budget. */
-async function encodeTableCrop(
-  grid: NonNullable<ReturnType<typeof findScannedGrid>>,
+async function encodeOptionalCrop(
+  source: ImageData | NonNullable<ReturnType<typeof findScannedGrid>>,
   task: PdfTask,
   budget: { pixels: number; bytes: number },
+  crop?: OcrRectangle,
 ) {
-  const pixels = grid.width * grid.height;
+  const { width, height } = crop ?? source;
+  const pixels = width * height;
   if (
     budget.pixels + pixels > PDF_RENDER_LIMITS.maxTotalExportPixels ||
     budget.bytes >= PDF_RENDER_LIMITS.maxExportBytes
@@ -518,11 +533,11 @@ async function encodeTableCrop(
   budget.pixels += pixels;
   const next = { bytes: budget.bytes };
   try {
-    const blob = await encodeOcrPixels(
-      new ImageData(grid.pixels, grid.width, grid.height),
-      task,
-      next,
-    );
+    const image =
+      "pixels" in source
+        ? new ImageData(source.pixels, source.width, source.height)
+        : source;
+    const blob = await encodeOcrPixels(image, task, next, crop);
     budget.bytes = next.bytes;
     return blob;
   } catch (error) {
@@ -534,6 +549,47 @@ async function encodeTableCrop(
       throw error;
     return;
   }
+}
+
+// Figure coordinates and both OCR readings refer to the visible raster.
+// Reject the entire reading band when a table or text could be duplicated.
+async function encodeScanFigures(
+  image: ImageData,
+  page: ConversionPage,
+  panels: OcrRectangle[],
+  grid: OcrRectangle | undefined,
+  readings: OcrPage[],
+  task: PdfTask,
+  budget: { pixels: number; bytes: number },
+) {
+  const sx = page.width / image.width,
+    sy = page.height / image.height;
+  const pictures: ConversionPicture[] = [];
+  for (const panel of panels) {
+    const { left, top, width, height } = panel;
+    const overlaps = (start: number, end: number) =>
+      start < top + height && end > top;
+    if (
+      (grid && overlaps(grid.top, grid.top + grid.height)) ||
+      readings.some((reading) =>
+        reading.lines.some(({ bbox }) => overlaps(bbox.y0, bbox.y1)),
+      )
+    )
+      continue;
+    const png = await encodeOptionalCrop(image, task, budget, panel);
+    if (!png) continue;
+    const bytes = new Uint8Array(await task.wait(png.arrayBuffer()));
+    task.assertCurrent();
+    pictures.push({
+      bytes,
+      type: "png",
+      x: left * sx,
+      y: top * sy,
+      width: width * sx,
+      height: height * sy,
+    });
+  }
+  return pictures;
 }
 
 async function renderPage(
@@ -727,12 +783,12 @@ export async function convertPdf(
           const operators =
             knownOperators ?? (await task.wait(page.getOperatorList()));
           task.assertCurrent();
-          const ocrScale = getOcrRenderScale(operators, viewport, pdfjs.OPS);
+          const plan = getOcrRenderPlan(operators, viewport, pdfjs.OPS);
           const rendered = await renderPage(
             page,
             task,
             "png",
-            ocrScale,
+            plan.scale,
             budget,
             undefined,
             smart || (options.kind === "word" && mode === "ocr-layout"),
@@ -743,7 +799,11 @@ export async function convertPdf(
             smart && rendered.pixels
               ? findScannedGrid(rendered.pixels, converted, task.assertCurrent)
               : undefined;
-          if (smart) rendered.pixels = undefined;
+          const panels =
+            smart && plan.fullPageScan && rendered.pixels
+              ? findScannedFigures(rendered.pixels, task.assertCurrent)
+              : [];
+          if (smart && !panels.length) rendered.pixels = undefined;
           recognitionStart = 30;
           recognitionEnd = grid ? 75 : 100;
           ocrSession ??= createOcrSession(
@@ -780,7 +840,7 @@ export async function convertPdf(
           const gap = grid && findAsideGap(grid, pageReading, rendered.width);
           const crop = gap
             ? rendered.blob
-            : grid && (await encodeTableCrop(grid, task, budget));
+            : grid && (await encodeOptionalCrop(grid, task, budget));
           task.assertCurrent();
           if (grid && crop) {
             recognitionStart = 75;
@@ -819,6 +879,22 @@ export async function convertPdf(
                 ? [...pageItems, ...converted.items]
                 : converted.items,
             );
+            if (
+              rendered.pixels &&
+              converted.items.length &&
+              !converted.pictures.length
+            ) {
+              converted.pictures = await encodeScanFigures(
+                rendered.pixels,
+                converted,
+                panels,
+                grid,
+                pageReading === result ? [result] : [pageReading, result],
+                task,
+                budget,
+              );
+            }
+            rendered.pixels = undefined;
             const table = converted.rules && ruledTables(converted)[0]?.grid;
             if (grid && !table) {
               tableFallback.push(number);

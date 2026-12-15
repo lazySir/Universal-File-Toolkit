@@ -277,7 +277,11 @@ async function extractedPageText(page: Page, source: Uint8Array) {
   );
 }
 
-async function scannedTextPdf(browser: Browser, chinese = false) {
+async function scannedTextPdf(
+  browser: Browser,
+  chinese = false,
+  withPanels = false,
+) {
   const source = await browser.newPage({
     viewport: { width: 1200, height: 900 },
     deviceScaleFactor: 1,
@@ -288,12 +292,48 @@ async function scannedTextPdf(browser: Browser, chinese = false) {
       main{position:absolute;left:100px;top:120px;font:64px/1.6 ${chinese ? 'SimSun,"Microsoft YaHei",serif' : "Arial,sans-serif"}}
       p{margin:0 0 36px}</style><main>${chinese ? "<p>中文测试 文件转换</p><p>OCR 48291</p>" : "<p>LOCAL OCR TEST</p><p>Invoice 48291</p>"}</main></html>`);
     await source.evaluate(() => document.fonts.ready);
+    if (withPanels) {
+      await source.evaluate(() => {
+        for (const top of [450, 680]) {
+          const canvas = document.createElement("canvas");
+          canvas.width = 400;
+          canvas.height = 160;
+          canvas.style.cssText = `position:absolute;left:100px;top:${top}px`;
+          const ctx = canvas.getContext("2d")!;
+          ctx.fillStyle = "#eff6ff";
+          ctx.fillRect(0, 0, 400, 160);
+          ctx.fillStyle = "#4169e1";
+          ctx.fillRect(80, 75, 60, 65);
+          ctx.fillStyle = "#008080";
+          ctx.fillRect(175, 50, 60, 90);
+          ctx.fillStyle = "#ffa500";
+          ctx.fillRect(270, 20, 60, 120);
+          document.body.append(canvas);
+        }
+      });
+    }
     const screenshot = await source.screenshot({ type: "png" });
     const pdf = await PDFDocument.create();
     const image = await pdf.embedPng(screenshot);
-    pdf
-      .addPage([600, 450])
-      .drawImage(image, { x: 0, y: 0, width: 600, height: 450 });
+    const page = pdf.addPage([600, 450]);
+    page.drawImage(image, { x: 0, y: 0, width: 600, height: 450 });
+    if (withPanels) {
+      // The top chart is completely covered. The last bar of the lower chart is blacked out.
+      page.drawRectangle({
+        x: 45,
+        y: 140,
+        width: 210,
+        height: 90,
+        color: rgb(1, 1, 1),
+      });
+      page.drawRectangle({
+        x: 180,
+        y: 35,
+        width: 40,
+        height: 70,
+        color: rgb(0, 0, 0),
+      });
+    }
     return { pdf: await pdf.save(), screenshot };
   } finally {
     await source.close();
@@ -417,7 +457,7 @@ test("default Word keeps adjacent prose once and flags the scanned table page", 
   );
 });
 
-test("default Word recovers amounts from a rasterized Word report", async ({
+test("default Word recovers amounts and the chart from a rasterized Word report", async ({
   page,
 }) => {
   test.setTimeout(120_000);
@@ -458,7 +498,7 @@ test("default Word recovers amounts from a rasterized Word report", async ({
   pdf.addPage([width, height]).drawImage(image, { x: 0, y: 0, width, height });
   const bytes = await pdf.save();
   expect(await extractedPageText(page, bytes)).toEqual([""]);
-  const { structure, xml } = await convertDefault(
+  const { archive, structure, xml } = await convertDefault(
     page,
     bytes,
     "scan-table-report.pdf",
@@ -483,6 +523,46 @@ test("default Word recovers amounts from a rasterized Word report", async ({
   expect(structure.text.replace(/\s/g, "")).toContain(
     "文件处理工具项目进展报告",
   );
+  expect(structure.inlineImages).toBe(1);
+  expect(structure.anchoredImages).toBe(0);
+  expect(media(archive)).toHaveLength(1);
+  expect(structure.text.match(/原始独立插图/g)).toHaveLength(1);
+  expect(xml.indexOf("<wp:inline")).toBeGreaterThan(xml.indexOf("原文插图"));
+  expect(xml.indexOf("<wp:inline")).toBeLessThan(xml.indexOf("原始独立插图"));
+  // The full scan is 1787 × 2526. Only the tinted panel and its three bars belong here.
+  const chart = await page.evaluate(
+    async (bytes) => {
+      const bitmap = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const { width, height } = bitmap;
+      const canvas = new OffscreenCanvas(width, height);
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      const sample = (x: number, y: number) => [
+        ...ctx.getImageData(Math.floor(width * x), Math.floor(height * y), 1, 1)
+          .data,
+      ];
+      return {
+        width,
+        height,
+        colors: [
+          sample(0.1, 0.1),
+          sample(0.2, 0.83),
+          sample(0.44, 0.7),
+          sample(0.67, 0.5),
+        ],
+      };
+    },
+    [...archive[media(archive)[0]]],
+  );
+  expect(Math.abs(chart.width - 750)).toBeLessThanOrEqual(3);
+  expect(Math.abs(chart.height - 422)).toBeLessThanOrEqual(3);
+  expect(chart.colors).toEqual([
+    [239, 246, 255, 255],
+    [65, 105, 225, 255],
+    [0, 128, 128, 255],
+    [255, 165, 0, 255],
+  ]);
 });
 
 test("default Word contains editable body paragraphs and a native numeric table", async ({
@@ -647,6 +727,38 @@ test("default Word recognizes a real English scan as body paragraphs without a p
   expect(media(archive)).toEqual([]);
   expect(structure.inlineImages).toBe(0);
   await expect(page.locator(".ocr-confidence")).toContainText("第 1 页");
+});
+
+test("default Word keeps covering paints in a scanned chart and skips a fully hidden chart", async ({
+  page,
+  browser,
+}) => {
+  const { pdf } = await scannedTextPdf(browser, false, true);
+  const { archive, structure } = await convertDefault(
+    page,
+    pdf,
+    "covered-charts.pdf",
+    "eng",
+  );
+  expect(structure.text.match(/48291/g)).toHaveLength(1);
+  expect(structure.inlineImages).toBe(1);
+  expect(media(archive)).toHaveLength(1);
+  const picture = await page.evaluate(
+    async (bytes) => {
+      const image = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const { width, height } = image;
+      const ctx = new OffscreenCanvas(width, height).getContext("2d")!;
+      ctx.drawImage(image, 0, 0);
+      image.close();
+      return {
+        width,
+        height,
+        covered: [...ctx.getImageData(300, 100, 1, 1).data],
+      };
+    },
+    [...archive[media(archive)[0]]],
+  );
+  expect(picture).toEqual({ width: 400, height: 160, covered: [0, 0, 0, 255] });
 });
 
 test("default Word recovers visible body text from complex clips and hidden layers without secrets", async ({
