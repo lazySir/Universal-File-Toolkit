@@ -28,3 +28,16 @@ The PDFs below contain only the synthetic image. The DOCX files are unedited dow
 | [scan-table-en-gaps.pdf](../../docs/examples/scan-table-en-gaps.pdf)   | 32,532 | `4681a2266aeecebba92e67375645ce5954bab17f19f6df6d561612eb497b96cb` |
 | [scan-table-zh-gaps.docx](../../docs/examples/scan-table-zh-gaps.docx) | 2,323  | `0747e9e4f7bc21d944c2984d49e5003a6e876e80ffd149bf68ac925b9312915e` |
 | [scan-table-zh-gaps.pdf](../../docs/examples/scan-table-zh-gaps.pdf)   | 33,587 | `f0880838e28a8ec6ad8f7b180e1c22ec3a0989f597917e780b4db46c094a6492` |
+
+## Scans with a slight tilt
+
+`tests/pdf-editable-body.spec.ts` draws the intact 1,500 × 1,100 table and rotates the entire screenshot about its center on a white canvas. The English image turns 1.5° clockwise and the Simplified Chinese image 1.2° counterclockwise. Each PDF embeds just that image. Run `npx playwright test tests/pdf-editable-body.spec.ts --grep "with skew|rotation at intersections"` to reproduce both conversions and the separate intersection checks. Fonts and file timestamps may differ when regenerating the samples.
+
+These DOCX downloads still have the original owner in row two and an empty status cell in row three. The [Word comparison images](../../docs/pdf-docx-word-validation.md#scan-skew) show edits made to separate copies.
+
+| File                                                                   |   Bytes | SHA-256                                                            |
+| ---------------------------------------------------------------------- | ------: | ------------------------------------------------------------------ |
+| [scan-table-en-skew.docx](../../docs/examples/scan-table-en-skew.docx) |   2,235 | `f10e93fff009f934bdcc26ae2c1c4c8c046b1a68f3de1d2e23a1ad3fc6196448` |
+| [scan-table-en-skew.pdf](../../docs/examples/scan-table-en-skew.pdf)   | 132,196 | `66fa1b238a9ec8a04a0e362b8ef8da47bc94e9dafb34589bb88756e3062a2fb2` |
+| [scan-table-zh-skew.docx](../../docs/examples/scan-table-zh-skew.docx) |   2,331 | `0475fdfebd5fd6f1a946769043e94db367dbe01e097d2beac1b0942cc7195266` |
+| [scan-table-zh-skew.pdf](../../docs/examples/scan-table-zh-skew.pdf)   | 121,004 | `871b280ca5894f2f910ab603bac422d1b736922789f874f8f9dfe5e0b6e56930` |

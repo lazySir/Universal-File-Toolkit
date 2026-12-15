@@ -45,6 +45,15 @@ This [image-only PDF](./docs/examples/scan-table-en-gaps.pdf) has a two-pixel ga
 
 </details>
 
+<details>
+<summary>What if the page went through the scanner at an angle? Try a 1.5° tilt</summary>
+
+Convert this [image-only PDF](./docs/examples/scan-table-en-skew.pdf) in the recommended mode with **English** recognition. Leave the page at its original angle. Open the [unedited DOCX](./docs/examples/scan-table-en-skew.docx), change `Alice` to `Morgan` in the Design row and enter `Done` in the blank status cell for Testing. [See the Word checks for both languages](./docs/pdf-docx-word-validation.md#scan-skew).
+
+![A scan tilted 1.5° clockwise beside the reopened Word table with Morgan in the second column and Done in the third](./docs/images/table-skew-en.png)
+
+</details>
+
 ### Choose a Word mode
 
 | What you want to do                      | Mode                                               | What to expect                                                                                                                |
@@ -58,7 +67,7 @@ This [image-only PDF](./docs/examples/scan-table-en-gaps.pdf) has a two-pixel ga
 
 **What to check in the output**
 
-- Ruled tables with selectable text can retain blank cells and horizontal or vertical merges. Scans work best with one upright table on light paper. The recommended mode can recover some borders with tiny gaps. Missing intersections, longer breaks, skew, merged cells, and side notes can affect the result.
+- Ruled tables with selectable text can retain blank cells and horizontal or vertical merges. Scans work best with a single clear table on light paper. The recommended mode can recover some upright grids with tiny gaps or intact grids at a slight angle (estimated tilt of 0.4° to 2° in either direction). Missing intersections, longer breaks, perspective distortion, merged cells and side notes can affect the result.
 - The recommended mode can keep some isolated, multicolored rectangular panels from scans as PNG pictures. Their underlying chart data cannot be edited. Monochrome charts, white backgrounds, or nearby text and tables can cause a figure to be missed.
 - If clipping, layers, or overlapping content make text visibility uncertain, the recommended mode recognizes the rendered page. Keep layout and Easy editing may preserve the page as an image. Check the page numbers in the conversion warnings.
 

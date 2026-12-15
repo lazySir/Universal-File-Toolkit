@@ -797,7 +797,12 @@ export async function convertPdf(
           // Never reuse path geometry or text from the discarded native layer.
           const grid =
             smart && rendered.pixels
-              ? findScannedGrid(rendered.pixels, converted, task.assertCurrent)
+              ? findScannedGrid(
+                  rendered.pixels,
+                  converted,
+                  task.assertCurrent,
+                  plan.fullPageScan,
+                )
               : undefined;
           const panels =
             smart && plan.fullPageScan && rendered.pixels
@@ -888,7 +893,7 @@ export async function convertPdf(
                 rendered.pixels,
                 converted,
                 panels,
-                grid,
+                grid?.skew?.bounds ?? grid,
                 pageReading === result ? [result] : [pageReading, result],
                 task,
                 budget,

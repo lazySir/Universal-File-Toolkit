@@ -343,7 +343,11 @@ async function scannedTextPdf(
 async function scannedTablePdf(
   browser: Browser,
   chinese: boolean,
-  { aside, gaps }: { aside?: string[]; gaps?: boolean } = {},
+  {
+    aside,
+    gaps,
+    skew,
+  }: { aside?: string[]; gaps?: boolean; skew?: number } = {},
 ) {
   const width = aside ? 2150 : 1500;
   const title = chinese ? "文件处理报告" : "Project report";
@@ -389,6 +393,27 @@ async function scannedTablePdf(
       });
     }
     screenshot = await source.screenshot({ type: "png" });
+    if (skew) {
+      const rotated = await source.evaluate(
+        async ({ data, degrees }) => {
+          const image = new Image();
+          image.src = `data:image/png;base64,${data}`;
+          await image.decode();
+          const canvas = document.createElement("canvas");
+          const w = (canvas.width = image.width);
+          const h = (canvas.height = image.height);
+          const ctx = canvas.getContext("2d")!;
+          ctx.fillStyle = "white";
+          ctx.fillRect(0, 0, w, h);
+          ctx.translate(w / 2, h / 2);
+          ctx.rotate((degrees * Math.PI) / 180);
+          ctx.drawImage(image, -w / 2, -h / 2);
+          return canvas.toDataURL().split(",")[1];
+        },
+        { data: screenshot.toString("base64"), degrees: skew },
+      );
+      screenshot = Buffer.from(rotated, "base64");
+    }
   } finally {
     await source.close();
   }
@@ -402,17 +427,80 @@ async function scannedTablePdf(
   return { bytes, title, rows };
 }
 
-for (const sample of ["en", "zh", "en-gaps", "zh-gaps"]) {
+test("rotation at intersections does not split or duplicate a scan rule", async ({
+  page,
+}) => {
+  await page.goto("/tools/pdf-to-word");
+  const cells = await page.evaluate(async () => {
+    const loader = "/src/lib/scanned-table.ts";
+    const { findScannedGrid } = await import(loader);
+    const paper = { width: 600, height: 440 };
+    const source = document.createElement("canvas"),
+      copy = document.createElement("canvas");
+    const w = (source.width = copy.width = 1500),
+      h = (source.height = copy.height = 1100);
+    const pen = source.getContext("2d")!,
+      ctx = copy.getContext("2d", { willReadFrequently: true })!;
+    return [
+      [4, -1],
+      [4, 1.2],
+      [3, -0.8],
+      [5, -1],
+    ].map(([size, angle]) => {
+      pen.fillStyle = "white";
+      pen.fillRect(0, 0, w, h);
+      pen.fillStyle = "#222";
+      for (const x of [100, 626, 1011, 1396])
+        pen.fillRect(x, 230, size, 576 + size);
+      for (const y of [230, 374, 518, 662, 806])
+        pen.fillRect(100, y, 1296 + size, size);
+      for (let i = 0; i < 12; i++)
+        if (i !== 8)
+          pen.fillRect(
+            [154, 680, 1065][i % 3],
+            275 + Math.floor(i / 3) * 144,
+            18,
+            25,
+          );
+      ctx.save();
+      ctx.fillStyle = "white";
+      ctx.fillRect(0, 0, w, h);
+      ctx.translate(w / 2, h / 2);
+      ctx.rotate((angle * Math.PI) / 180);
+      ctx.drawImage(source, -w / 2, -h / 2);
+      ctx.restore();
+      const scan = findScannedGrid(
+        ctx.getImageData(0, 0, w, h),
+        paper,
+        undefined,
+        true,
+      );
+      return scan && [scan.xs.length, scan.ys.length, ...scan.occupied];
+    });
+  });
+  expect(cells).toEqual(
+    Array(4).fill([4, 5, 0, 1, 2, 3, 4, 5, 6, 7, 9, 10, 11]),
+  );
+});
+
+for (const sample of ["en", "zh", "en-gaps", "zh-gaps", "en-skew", "zh-skew"]) {
   const chinese = sample.startsWith("zh");
   const language = chinese ? "chi_sim+eng" : "eng";
   const gaps = sample.endsWith("-gaps");
-  test(`default Word rebuilds an image-only table with a blank cell (${language})${gaps ? " and small gaps" : ""}`, async ({
+  const skew = sample.endsWith("-skew") ? (chinese ? -1.2 : 1.5) : 0;
+  const condition = gaps
+    ? " and small gaps"
+    : skew
+      ? ` with skew ${skew}°`
+      : "";
+  test(`default Word rebuilds an image-only table with a blank cell (${language})${condition}`, async ({
     browser,
     page,
   }) => {
     test.setTimeout(120_000);
     const { bytes, title, rows } = await scannedTablePdf(browser, chinese, {
       gaps,
+      skew,
     });
     await page.goto("/tools/pdf-to-word");
     expect(await extractedPageText(page, bytes)).toEqual([""]);

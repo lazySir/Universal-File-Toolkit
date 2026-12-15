@@ -40,9 +40,13 @@ On native-text pages, `pdf-paint-order.ts` collects solid, nonwhite horizontal a
 
 ### Ruled tables on scanned pages
 
-Only smart Word conversion looks for a grid in the final visible raster. `scanned-table.ts` accepts one upright rectangle whose horizontal rules share both endpoints and whose vertical rules span the full height. The grid must meet the row, column, spacing and occupancy checks above. Thick bars, dense fills, marks touching the borders and partial dividers can disqualify a grid. Multiple grids, merged cells in scans and skew remain outside this path. Pages without a qualifying candidate use ordinary full-page recognition.
+Only smart Word conversion looks for a grid in the final visible raster. `scanned-table.ts` first looks for one upright rectangle whose horizontal rules share both endpoints and whose vertical rules span the full height. The grid must meet the row, column, spacing and occupancy checks above. Thick bars, dense fills, marks touching the borders and partial dividers can disqualify a grid. Multiple grids and merged cells in scans remain outside this path. Pages without a qualifying candidate use ordinary full-page recognition.
 
 The detector can join two collinear runs across a single gap on opaque light paper. The gap must span at most three raster pixels **and** at most one PDF point along the rule. Each side needs at least 16 consecutive dark pixels. The same size limit applies to the combined gap across the thickness of the rule. All intersections need visible ink. The detector records geometry without painting over the pixels used for page recognition.
+
+If the upright check finds no grid on a full-page scan, `scanned-table-skew.ts` follows narrow dark strokes at four-pixel intervals. Each direction has a limit of 32,000 samples. It fits a common slope to the horizontal and vertical traces and accepts an estimated tilt of 0.4° to 2° in either direction. The detector requires consistent slopes, continuous dark cores through the crossings and clear outer margins. A tilted grid with a broken rule can fail these checks.
+
+Only the table crop is resampled, within the existing four-million-pixel limit. First-pass boxes are projected into the same coordinate system for comparison. The original page and its recognition results stay intact. The full rotated bounds in page coordinates protect nearby paragraphs and figures. Tilted tables cannot use the border exceptions or the side-text recovery below. There is at most one extra recognition pass per page. If a proposed table fails validation, the converter keeps the full-page reading.
 
 The full-page reading remains available while the converter checks a second reading. For a table, it copies only cell interiors onto a white crop and reads it as one block. Word boxes must fit inside the detected cells, and their text must account for the corresponding OCR line. Every cell with at least six ink pixels needs recognized content. Empty cells cannot acquire text. These checks cannot prove every character was read. The converter checks overlapping first-pass tokens in order and rejects conflicting numbers. It also checks the final table geometry against independent pictures before accepting the replacement.
 
@@ -132,6 +136,12 @@ The language packages declare MIT metadata, while the deployed models have verif
 
 ## Verification
 
+### Slightly tilted scanned tables
+
+The [English scan](./examples/scan-table-en-skew.pdf) is rotated 1.5° clockwise and the [Chinese scan](./examples/scan-table-zh-skew.pdf) 1.2° counterclockwise. Neither previously produced a table. The [English DOCX](./examples/scan-table-en-skew.docx) and [Chinese DOCX](./examples/scan-table-zh-skew.docx) each contain one native 4 × 3 table between the title and footer. All 24 cells matched, including the two blanks. Four edits survived [saving and reopening in Word](./pdf-docx-word-validation.md#scan-skew). All five ZIP entries in each production download matched the corresponding checked file.
+
+A separate geometry check rotated the English image from 0.5° through 1.9° in 0.1° steps, in both directions, with stroke widths of two through six pixels. All 150 combinations produced the expected grid and blank cell position. Only the two linked samples went through the complete recognition and Word editing checks. The full run passed **618 unit tests** in 27 files and **56 Chromium tests**, including four intersection cases in one browser test. Type checking and production build passed. ESLint reported no errors and 521 existing Vue warnings.
+
 ### Small gaps in scanned table borders
 
 The [English](./examples/scan-table-en-gaps.pdf) and [Chinese](./examples/scan-table-zh-gaps.pdf) fixtures each differ from an intact 1,500 × 1,100 scan by 16 pixels. Each has two gaps, one per direction. Both previously produced zero tables. The new [English DOCX](./examples/scan-table-en-gaps.docx) and [Chinese DOCX](./examples/scan-table-zh-gaps.docx) each have one four-row, three-column table. All 24 cells, including two blanks, matched the samples. Both titles and footers remained in order. Four edits survived saving and reopening in [Microsoft Word](./pdf-docx-word-validation.md#scan-gaps).
@@ -197,12 +207,12 @@ Using the source image's pixel density removed a known error in this YaHei sampl
 
 An English OCR DOCX was also opened in Microsoft Word: it contained one page and two editable text shapes, and exporting it back to PDF retained both complete text lines. The recovered font size looked slightly smaller than the source, consistent with the approximate-layout description. This verifies one sample in Word; other documents and LibreOffice still need comparison.
 
-Recognition quality still needs evaluation on skewed pages, faint text, low-resolution scans, photos, tables and multiple columns. DOCX package checks verify positioned editable text and the absence of the scanned background. The existing parser and DOCX checks do not establish OCR accuracy across real document types.
+Recognition quality still needs evaluation on physical scans, more severe skew, faint text, low-resolution scans, photos, tables and multiple columns. DOCX package checks verify positioned editable text and the absence of the scanned background. The existing parser and DOCX checks do not establish OCR accuracy across real document types.
 
 ## Further conversion work
 
 - Evaluate plots on white paper, monochrome figures and captions beside artwork without duplicating recognized text.
-- Extend table recovery to skewed scans, scanned merges and multi-page layouts and improve paragraph, column and reading-order recovery.
+- Extend table recovery to perspective distortion, scanned merges and multi-page layouts and improve paragraph, column and reading-order recovery.
 - Add searchable PDF output with a recognized text layer.
 - Support queued batch conversions while keeping per-task page and memory limits.
 - Maintain realistic quality samples and compare recognition accuracy, retained content and rendering across Word applications.

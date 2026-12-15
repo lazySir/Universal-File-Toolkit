@@ -1,3 +1,4 @@
+import { alignBox, copySkewedCells, skewedGrid } from "./scanned-table-skew";
 import {
   MAX_OCR_CHARACTERS,
   MAX_OCR_LINES,
@@ -210,6 +211,7 @@ export function findScannedGrid(
   image: Raster,
   page: { width: number; height: number },
   check: () => void = () => {},
+  allowSkew = false,
 ) {
   check();
   const { width, height, data } = image;
@@ -227,8 +229,12 @@ export function findScannedGrid(
   const sx = page.width / width,
     sy = page.height / height;
   const horizontal = strokes(image, false, sx, check);
-  if (horizontal.length < 3) return;
-  const grid = rectangle(horizontal, strokes(image, true, sy, check));
+  const aligned =
+    horizontal.length >= 3
+      ? rectangle(horizontal, strokes(image, true, sy, check))
+      : undefined;
+  const rotated = !aligned && allowSkew ? skewedGrid(image, check) : undefined;
+  const grid = aligned ?? rotated;
   if (!grid) return;
   const { xs, ys } = grid;
   if (!validAxis(xs, ys, sx, sy, 10) || !validAxis(ys, xs, sy, sx, 6)) return;
@@ -238,6 +244,9 @@ export function findScannedGrid(
     h = bottom - top;
   if (w * h > MAX_CROP_PIXELS) return;
   const pixels = new Uint8ClampedArray(w * h * 4).fill(255);
+  if (rotated && !copySkewedCells(image, rotated, pixels, check)) return;
+  const source = rotated ? pixels : data;
+  const padding = rotated ? 2 : 1;
   const occupied = new Set<number>();
   for (let r = 1; r < ys.length; r++) {
     const y0 = ys[r - 1].to,
@@ -248,20 +257,25 @@ export function findScannedGrid(
       let ink = 0;
       for (let y = y0; y < y1; y++) {
         check();
-        const start = (y * width + x0) * 4;
+        const dest = ((y - top) * w + x0 - left) * 4;
+        const start = rotated ? dest : (y * width + x0) * 4;
         for (let x = x0, i = start; x < x1; x++, i += 4) {
-          if (data[i + 3] !== 255) return;
-          if (Math.min(data[i], data[i + 1], data[i + 2]) >= PAPER_MIN)
+          if (source[i + 3] !== 255) return;
+          if (Math.min(source[i], source[i + 1], source[i + 2]) >= PAPER_MIN)
             continue;
           // A dark neighbor could be a glyph joined to the line, or a
           // partial divider too short for the directional run detector.
-          if (x === x0 || x === x1 - 1 || y === y0 || y === y1 - 1) return;
+          if (
+            x < x0 + padding ||
+            x >= x1 - padding ||
+            y < y0 + padding ||
+            y >= y1 - padding
+          )
+            return;
           ink++;
         }
-        pixels.set(
-          data.subarray(start, start + (x1 - x0) * 4),
-          ((y - top) * w + x0 - left) * 4,
-        );
+        if (!rotated)
+          pixels.set(data.subarray(start, start + (x1 - x0) * 4), dest);
       }
       if (ink > (x1 - x0) * (y1 - y0) * 0.3) return;
       if (ink >= 6) occupied.add((r - 1) * (xs.length - 1) + c - 1);
@@ -288,7 +302,18 @@ export function findScannedGrid(
         end: midpoint(cross[cross.length - 1]) * along,
       });
   }
-  return { left, top, width: w, height: h, pixels, rules, xs, ys, occupied };
+  return {
+    left,
+    top,
+    width: w,
+    height: h,
+    pixels,
+    rules,
+    xs,
+    ys,
+    occupied,
+    skew: rotated?.skew,
+  };
 }
 
 type Scan = NonNullable<ReturnType<typeof findScannedGrid>>;
@@ -296,6 +321,7 @@ type Scan = NonNullable<ReturnType<typeof findScannedGrid>>;
 // Adjacent prose precludes a ruled table. If a single unusually wide gap
 // separates two aligned lines, spend the optional reading on that gap only.
 export function findAsideGap(scan: Scan, page: OcrPage, pageWidth: number) {
+  if (scan.skew) return;
   const right = scan.left + scan.width;
   const notes = page.lines
     .filter(
@@ -524,11 +550,14 @@ export function recoverScanTable(
   let comparisons = 0,
     characters = 0,
     checkedPixels = 0;
+  const band = scan.skew?.bounds ?? scan;
   for (const line of original.lines) {
     if (!line.text.trim()) continue;
-    const { x0, x1, y0, y1 } = line.bbox;
-    if (y1 <= top) before.push(line);
-    else if (y0 >= top + height) after.push(line);
+    const { x0, x1, y0, y1 } = scan.skew
+      ? alignBox(line.bbox, scan.skew)
+      : line.bbox;
+    if (line.bbox.y1 <= band.top) before.push(line);
+    else if (line.bbox.y0 >= band.top + band.height) after.push(line);
     else {
       if (x0 < left || x1 > left + width || y0 < top || y1 > top + height)
         return;
@@ -540,7 +569,12 @@ export function recoverScanTable(
       characters += nearby.reduce((sum, cell) => sum + cell.text.length, 0);
       if (characters > 1_000_000) return;
       if (keepsReading(line.text, nearby)) continue;
-      if (line.confidence >= 70 || !FRAME_MARKS.test(line.text.trim())) return;
+      if (
+        scan.skew ||
+        line.confidence >= 70 ||
+        !FRAME_MARKS.test(line.text.trim())
+      )
+        return;
       // A wide cell can itself take up 90% of a grid. Require readings in
       // both outer columns before treating a line as a row-wide artifact.
       if (

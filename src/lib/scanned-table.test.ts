@@ -70,6 +70,196 @@ function fixture() {
   return { original, scan, image };
 }
 
+// Simulate a rotated scan by sampling the source at pixel centers. A second
+// angle gives an oblique form with non-perpendicular rules.
+function tilt(
+  image: ReturnType<typeof sample>["image"],
+  angle: number,
+  other = angle,
+) {
+  const { width, height } = image;
+  const data = new Uint8ClampedArray(image.data.length).fill(255);
+  const a = (angle * Math.PI) / 180,
+    b = (other * Math.PI) / 180;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const dx = x + 0.5 - width / 2,
+        dy = y + 0.5 - height / 2;
+      const u = Math.floor(width / 2 + dx * Math.cos(b) + dy * Math.sin(b));
+      const v = Math.floor(height / 2 - dx * Math.sin(a) + dy * Math.cos(a));
+      if (u < 0 || v < 0 || u >= width || v >= height) continue;
+      const i = (v * width + u) * 4;
+      data.set(image.data.subarray(i, i + 4), (y * width + x) * 4);
+    }
+  }
+  return { width, height, data };
+}
+
+describe("skewed scan tables", () => {
+  it.each([1.5, -1.2, 0.8, -1.85])(
+    "aligns both axes at %s degrees without changing the source",
+    (degrees) => {
+      const { image, ink, grid } = sample();
+      grid();
+      ink();
+      const rotated = tilt(image, degrees);
+      const original = rotated.data.slice();
+      expect(findScannedGrid(rotated, paper)).toBeUndefined();
+      const scan = findScannedGrid(rotated, paper, undefined, true)!;
+      expect(scan).toBeDefined();
+      expect(scan.occupied).toEqual(new Set([0, 1, 2]));
+      expect(scan.rules).toHaveLength(6);
+      expect(scan.rules[0].at).toBeCloseTo(30.75, 0);
+      expect(scan.rules[3].at).toBeCloseTo((21.5 * 200) / 401, 0);
+      expect(scan.pixels[0]).toBe(255);
+      expect(
+        scan.pixels[((90 - scan.top) * scan.width + 50 - scan.left) * 4],
+      ).toBe(22);
+      const before = pageWith([
+        box("Heading", 32, 10),
+        box("3", 44, 191),
+        box("Footer", 32, 280),
+      ]);
+      const result = recoverScanTable(scan, before, cropText())!;
+      expect(result.lines.map((line) => line.text)).toEqual([
+        "Heading",
+        "项目",
+        "Count",
+        "3",
+        "Footer",
+      ]);
+      expect(result.lines[0]).toEqual(before.lines[0]);
+      expect(result.lines[result.lines.length - 1]).toEqual(before.lines[2]);
+      expect(rotated.data.every((v, i) => v === original[i])).toBe(true);
+    },
+  );
+  it.each([
+    "paragraphs",
+    "underlines",
+    "missing crossing",
+    "merged cells",
+    "short partial divider",
+    "oblique grid",
+    "excess tilt",
+    "near-horizontal",
+    "thick bars",
+    "filled cell",
+    "touching text",
+    "transparent cell",
+    "incomplete rule",
+    "empty form",
+  ])("rejects %s even when deskew is enabled", (kind) => {
+    const { image, grid, ink, rect } = sample(kind === "thick bars" ? 12 : 3);
+    if (kind !== "empty form") ink();
+    if (kind === "underlines")
+      for (const y of [60, 160, 260]) rect(20, y, 353, 3);
+    else if (kind !== "paragraphs") grid();
+    if (kind === "missing crossing") rect(220, 160, 3, 3, 255);
+    if (kind === "merged cells") rect(220, 63, 3, 97, 255);
+    if (kind === "short partial divider") rect(146, 60, 3, 56);
+    if (kind === "filled cell") rect(26, 66, 188, 88, 185);
+    if (kind === "touching text") rect(207, 90, 13, 20);
+    if (kind === "transparent cell")
+      image.data[(144 * image.width + 20 + 100) * 4 + 3] = 0;
+    if (kind === "incomplete rule") rect(131, 160, 8, 3, 255);
+    const angle =
+      kind === "excess tilt" ? 3 : kind === "near-horizontal" ? 0.2 : 1.5;
+    const rotated = tilt(image, angle, kind === "oblique grid" ? -1 : angle);
+    expect(findScannedGrid(rotated, paper, undefined, true)).toBeUndefined();
+  });
+  it("leaves a straight table on its original pixel path", () => {
+    const { image, scan } = fixture();
+    const found = findScannedGrid(image, paper, undefined, true)!;
+    expect(found.skew).toBeUndefined();
+    expect(found.rules).toEqual(scan.rules);
+    expect(found.pixels.every((v, i) => v === scan.pixels[i])).toBe(true);
+  });
+  it("checks cancellation while tracing and copying without rotating the page", () => {
+    const { image } = fixture();
+    const rotated = tilt(image, -1.2);
+    const before = rotated.data.slice();
+    let visits = 0;
+    findScannedGrid(rotated, paper, () => {
+      visits++;
+    });
+    for (const offset of [20, 230]) {
+      let steps = 0;
+      expect(() =>
+        findScannedGrid(
+          rotated,
+          paper,
+          () => {
+            if (++steps === visits + offset) throw new Error("cancelled");
+          },
+          true,
+        ),
+      ).toThrow("cancelled");
+    }
+    expect(rotated.data.every((v, i) => v === before[i])).toBe(true);
+  });
+  it("skips dense noise and excessive page sizes before reserving a crop", () => {
+    const width = 1000,
+      height = 900;
+    const data = new Uint8ClampedArray(width * height * 4).fill(255);
+    for (let y = 2; y < height; y += 4)
+      for (let x = 1; x < width; x += 4) {
+        const offset = (y * width + x) * 4;
+        data.fill(0, offset, offset + 3);
+        data.fill(0, offset + width * 4, offset + width * 4 + 3);
+      }
+    expect(
+      findScannedGrid({ width, height, data }, paper, undefined, true),
+    ).toBeUndefined();
+    expect(
+      findScannedGrid(
+        { width: 4096, height: 2048, data },
+        paper,
+        undefined,
+        true,
+      ),
+    ).toBeUndefined();
+  });
+  it("rejects a second grid and partial borders outside an apparent table", () => {
+    const { image, grid, rect, ink } = sample();
+    grid();
+    ink();
+    for (const x of [40, 150, 280]) rect(x, 3, 3, 52);
+    for (const y of [3, 27, 52]) rect(40, y, 243, 3);
+    expect(
+      findScannedGrid(tilt(image, 1.5), paper, undefined, true),
+    ).toBeUndefined();
+  });
+  it("avoids axis-aligned side crops on a rotated grid", () => {
+    const { image } = fixture();
+    const scan = findScannedGrid(tilt(image, -1.2), paper, undefined, true)!;
+    const beside = pageWith([
+      box("Start", 415, 78, 80),
+      box("End", 418, 195, 52),
+    ]);
+    expect(findAsideGap(scan, beside, 620)).toBeUndefined();
+    expect(recoverScanTable(scan, beside, cropText())).toBeUndefined();
+  });
+  it.each(["name", "amount", "beside", "straddling"])(
+    "keeps first-pass text on a %s conflict",
+    (kind) => {
+      const { image, grid, ink } = sample();
+      grid();
+      ink();
+      const scan = findScannedGrid(tilt(image, 1.5), paper, undefined, true)!;
+      const original = pageWith([
+        kind === "name"
+          ? box("Mira", 42, 86)
+          : kind === "amount"
+            ? box("38", 45, 191)
+            : kind === "beside"
+              ? box("Note", 379, 82)
+              : box("Above", 38, 45),
+      ]);
+      expect(recoverScanTable(scan, original, cropText())).toBeUndefined();
+    },
+  );
+});
+
 describe("scanned ruled tables", () => {
   it.each([1, 3, 4])(
     "clears only a separate grid crop, with %i-pixel rules",
